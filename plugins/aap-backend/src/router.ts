@@ -1,4 +1,3 @@
-// plugins/aap-backend/src/router.ts
 import express from 'express';
 import Router from 'express-promise-router';
 import https from 'https';
@@ -31,6 +30,7 @@ const RESOURCES: Record<string, string> = {
   config: 'api/v2/config/',
   settings: 'api/v2/settings/',
   ping: 'api/v2/ping/',
+  metrics: 'api/v2/metrics/',
 };
 
 const CHILDREN: Record<string, Record<string, string>> = {
@@ -72,38 +72,52 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
   const rejectUnauthorized =
     config.getOptionalBoolean('aap.tls.rejectUnauthorized') ?? true;
 
+  const username =
+    config.getOptionalString('aap.username') ?? process.env.AAP_USERNAME ?? '';
+  const password =
+    config.getOptionalString('aap.password') ?? process.env.AAP_PASSWORD ?? '';
+  const basicAuthHeader =
+    username && password ? 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64') : undefined;
+
   if (!token) {
     logger.warn('AAP token não configurado (aap.controllerToken ou env AAP_CONTROLLER_TOKEN).');
   }
 
   const httpsAgent = new https.Agent({ rejectUnauthorized });
 
+  // Não force Content-Type nos GETs
   async function aapFetch(path: string, init?: any) {
     const url = path.startsWith('http')
       ? path
       : `${controllerUrl}${path.replace(/^\/+/, '')}`;
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      ...(init?.headers ?? {}),
+    };
     const res = await fetch(url, {
       agent: httpsAgent,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        ...(init?.headers ?? {}),
-      },
+      headers,
       ...init,
     });
     return res;
   }
 
-  // health
+  // Debug: quem sou eu (confirma usuário do token)
+  router.get('/whoami', async (_req, res) => {
+    const r = await aapFetch('api/v2/me/');
+    const body = await r.text().catch(() => '');
+    const ct = r.headers.get('content-type') ?? '';
+    res.status(r.status).type(ct || 'application/json').send(body);
+  });
+
+  // Básicos
   router.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
-  // ping
   router.get('/ping', async (_req, res) => {
     const r = await aapFetch(RESOURCES.ping);
     res.status(r.status).json(await r.json().catch(() => ({})));
   });
 
-  // exemplos fixos
   router.get('/jobs', async (req, res) => {
     const page = String(req.query.page ?? '1');
     const r = await aapFetch(`${RESOURCES.jobs}?page=${encodeURIComponent(page)}`);
@@ -120,6 +134,7 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
     const id = req.params.id;
     const r = await aapFetch(`${RESOURCES.job_templates}${encodeURIComponent(id)}/launch/`, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(req.body ?? {}),
     });
     res.status(r.status).json(await r.json().catch(() => ({})));
@@ -130,7 +145,7 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
     res.status(r.status).json(await r.json().catch(() => ({})));
   });
 
-  // explorer: lista e detalhe
+  // Explorer genérico
   router.get('/resource/:name', async (req, res) => {
     const name = String(req.params.name);
     const basePath = RESOURCES[name];
@@ -155,7 +170,6 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
     res.status(r.status).json(await r.json().catch(() => ({})));
   });
 
-  // explorer: children conhecidos
   router.get('/resource/:name/:id/:child', async (req, res) => {
     const name = String(req.params.name);
     const id = String(req.params.id);
@@ -183,12 +197,10 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
     res.status(r.status).json(body ?? {});
   });
 
-  // NOVO: seguir um link do AAP (por exemplo, related.inventory = "/api/v2/inventories/2/")
-  // Segurança: só permite paths que começam com "api/v2/" (com ou sem barra inicial)
   router.get('/follow', async (req, res) => {
     const raw = String(req.query.path || '');
     const path = raw.replace(/^https?:\/\/[^/]+/i, '').replace(/^\/+/, '');
-    if (!/^api\/v2\/[a-z0-9_\/\-]+\/?$/i.test(path)) {
+    if (!/^api\/v2\/[a-zA-Z0-9_\/\-]+\/?$/i.test(path)) {
       return res.status(400).json({ error: 'Invalid or unsupported follow path' });
     }
     const r = await aapFetch(path);
@@ -203,14 +215,104 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
     res.status(r.status).json(body ?? {});
   });
 
-  // ação: SCM update de projeto
   router.post('/resource/projects/:id/update', async (req, res) => {
     const id = String(req.params.id);
     const r = await aapFetch(`api/v2/projects/${encodeURIComponent(id)}/update/`, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
     });
     res.status(r.status).json(await r.json().catch(() => ({})));
+  });
+
+  // --- Métricas (com fallbacks) ---
+  function parsePrometheusText(text: string) {
+    type Sample = { labels: Record<string, string>; value: number; ts?: number };
+    type Metric = { name: string; help?: string; type?: string; samples: Sample[] };
+    const metrics: Record<string, Metric> = {};
+    const help: Record<string, string> = {};
+    const type: Record<string, string> = {};
+    const lines = text.split(/\r?\n/);
+    const reSample = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)(?:\s+(\d+))?$/;
+
+    function parseLabels(s: string): Record<string, string> {
+      const out: Record<string, string> = {};
+      if (!s) return out;
+      const inner = s.slice(1, -1);
+      let i = 0, cur = '', inQ = false, esc = false;
+      const parts: string[] = [];
+      while (i < inner.length) {
+        const ch = inner[i++];
+        if (esc) { cur += ch; esc = false; continue; }
+        if (ch === '"') { cur += ch; inQ = !inQ; continue; }
+        if (ch === '\\') { cur += ch; esc = true; continue; }
+        if (ch === ',' && !inQ) { parts.push(cur); cur = ''; continue; }
+        cur += ch;
+      }
+      if (cur) parts.push(cur);
+      for (const p of parts) {
+        const m = p.match(/^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"(.*)"\s*$/);
+        if (m) {
+          const val = m[2].replace(/\\"/g, '"').replace(/\\n/g, '\n').replace(/\\\\/g, '\\');
+          out[m[1]] = val;
+        }
+      }
+      return out;
+    }
+
+    for (const line of lines) {
+      if (!line || line.startsWith('# HELP')) {
+        const m = line.match(/^#\s+HELP\s+([a-zA-Z_:][a-zA-Z0-9_:]*)\s+(.+)$/);
+        if (m) help[m[1]] = m[2];
+        continue;
+      }
+      if (line.startsWith('# TYPE')) {
+        const m = line.match(/^#\s+TYPE\s+([a-zA-Z_:][a-zA-Z0-9_:]*)\s+([a-zA-Z_]+)$/);
+        if (m) type[m[1]] = m[2];
+        continue;
+      }
+      const sm = line.match(reSample);
+      if (!sm) continue;
+      const name = sm[1];
+      const labels = parseLabels(sm[2] ?? '');
+      const value = Number(sm[3]);
+      const ts = sm[4] ? Number(sm[4]) : undefined;
+
+      if (!metrics[name]) metrics[name] = { name, help: help[name], type: type[name], samples: [] };
+      metrics[name].samples.push({ labels, value, ts });
+    }
+
+    return Object.values(metrics);
+  }
+
+  async function fetchMetricsWithFallback() {
+    let r = await aapFetch(RESOURCES.metrics, {
+      headers: { Accept: 'text/plain; version=0.0.4' },
+    });
+    if (r.status === 401) {
+      r = await aapFetch(RESOURCES.metrics); // sem Accept
+    }
+    if (r.status === 401 && basicAuthHeader) {
+      r = await fetch(`${controllerUrl}${RESOURCES.metrics}`, {
+        agent: httpsAgent,
+        headers: { Authorization: basicAuthHeader, Accept: 'text/plain; version=0.0.4' },
+      });
+    }
+    return r;
+  }
+
+  router.get('/metrics/raw', async (_req, res) => {
+    const r = await fetchMetricsWithFallback();
+    const txt = await r.text().catch(() => '');
+    res.setHeader('content-type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.status(r.status).send(txt);
+  });
+
+  router.get('/metrics', async (_req, res) => {
+    const r = await fetchMetricsWithFallback();
+    const txt = await r.text().catch(() => '');
+    const parsed = parsePrometheusText(txt);
+    res.status(r.status).json({ metrics: parsed });
   });
 
   return router;
