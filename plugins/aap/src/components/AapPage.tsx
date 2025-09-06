@@ -7,7 +7,7 @@ import {
   Tabs, Tab, Box, IconButton, Tooltip, Snackbar, Alert, Stack,
   FormControl, InputLabel, Select, MenuItem, TextField, Drawer,
   Typography, Button, Chip, Accordion, AccordionSummary, AccordionDetails,
-  Paper, Grid, Card, CardContent,
+  Paper, Grid, Card, CardContent, Dialog, DialogTitle, DialogContent, DialogActions,
 } from '@mui/material';
 import RefreshIcon from '@mui/icons-material/Refresh';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
@@ -56,6 +56,7 @@ const EXPLORER_RESOURCES = [
   { label: 'Settings', value: 'settings' },
 ] as const;
 
+/* ========= Helpers de colunas ========= */
 function toColumns(rows: any[]) {
   if (!rows || rows.length === 0) return [];
   const sample = rows[0];
@@ -73,7 +74,7 @@ function toColumns(rows: any[]) {
   }));
 }
 
-/* ===== Helpers: nomes amigáveis e formatação de datas ===== */
+/* ===== Helpers: datas e nomes amigáveis ===== */
 const DATE_KEYS = /(created|modified|started|finished|last_login|updated|last_updated|completed|launch|timestamp)$/i;
 
 function isIsoLike(val: any) {
@@ -100,6 +101,7 @@ function prettyFromSummary(obj: any, key: string, val: any) {
     credential: 'credential',
     created_by: 'created_by',
     modified_by: 'modified_by',
+    execution_environment: 'execution_environment',
   };
   const sfKey = map[key];
   const name = sfKey && sf[sfKey]?.name;
@@ -117,20 +119,74 @@ function prettyValue(obj: any, key: string, val: any) {
   return out;
 }
 
+/** garante primitivos/strings em células */
+function asDisplay(val: any): string | number | boolean {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') return val;
+  if (Array.isArray(val)) {
+    return val
+      .map(v => (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? v : JSON.stringify(v)))
+      .join(', ');
+  }
+  try { return JSON.stringify(val); } catch { return String(val); }
+}
+
+/** aplica prettyValue + asDisplay em todas as colunas */
 function mapRowsPretty(rows: any[]) {
   return rows.map(r => {
-    const copy: any = { ...r };
-    Object.keys(copy).forEach(k => {
-      copy[k] = prettyValue(r, k, copy[k]);
-    });
-    return copy;
+    const out: any = {};
+    for (const [k, v] of Object.entries(r)) {
+      if (['url', 'related', 'summary_fields', 'results'].includes(k)) continue;
+      out[k] = asDisplay(prettyValue(r, k, v));
+    }
+    return out;
   });
+}
+
+/* ====== helpers específicos do Activity Stream ====== */
+function short(v: any, max = 120) {
+  const s = typeof v === 'string' ? v : JSON.stringify(v);
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+function summarizeChanges(changes: any): string {
+  if (!changes || typeof changes !== 'object') return short(changes);
+
+  // padrão { before: {..}, after: {..} }
+  if ('before' in changes || 'after' in changes) {
+    const before = changes.before ?? {};
+    const after = changes.after ?? {};
+    const keys = Array.from(new Set([...Object.keys(before), ...Object.keys(after)])).slice(0, 20);
+    if (keys.length === 0) return short(changes);
+    return keys
+      .map(k => `${k}: ${short(before[k])} → ${short(after[k])}`)
+      .join('\n');
+  }
+
+  // padrão { field: { from, to }, ... }
+  const entries = Object.entries(changes);
+  const looksDiff = entries.some(([, v]) => v && typeof v === 'object' && ('from' in (v as any) || 'to' in (v as any)));
+  if (looksDiff) {
+    return entries.slice(0, 20)
+      .map(([k, v]) => {
+        const from = (v as any)?.from;
+        const to = (v as any)?.to;
+        return `${k}: ${short(from)} → ${short(to)}`;
+      })
+      .join('\n');
+  }
+
+  // fallback: create/delete — lista campos principais
+  return entries.slice(0, 25).map(([k, v]) => `${k}: ${short(v)}`).join('\n');
 }
 
 /** ========= Drawer de detalhes ========= */
 function GenericDetail({ baseUrl, resource, item }: { baseUrl: string; resource: string; item: any }) {
   const [tab, setTab] = React.useState(0);
   const [children, setChildren] = React.useState<Record<string, { loading: boolean; error: string | null; data: any }>>({});
+  const [actionMsg, setActionMsg] = React.useState<string | null>(null);
+  const [actionErr, setActionErr] = React.useState<string | null>(null);
+  const [scheduleDialog, setScheduleDialog] = React.useState<{ open: boolean; path?: string }>({ open: false });
 
   const overviewPairs = React.useMemo(() => {
     const pairs = Object.entries(item || {})
@@ -141,6 +197,7 @@ function GenericDetail({ baseUrl, resource, item }: { baseUrl: string; resource:
     return pairs;
   }, [item]);
 
+  // >>> única declaração de `related` (mantida)
   const related: Record<string, string> = item?.related ?? {};
   const relatedKeys = Object.keys(related).filter(k => typeof related[k] === 'string');
 
@@ -151,12 +208,31 @@ function GenericDetail({ baseUrl, resource, item }: { baseUrl: string; resource:
   async function loadChild(child: string) {
     setChildren(s => ({ ...s, [child]: { loading: true, error: null, data: s[child]?.data } }));
     try {
-      const relUrl = String(related[child] ?? '');
+      let relUrl = String(related[child] ?? '');
+      if (/\/stdout\/?$/.test(relUrl) && !/[?&]format=/.test(relUrl)) {
+        relUrl += (relUrl.includes('?') ? '&' : '?') + 'format=txt';
+      }
       const path = cleanRelatedPath(relUrl);
       const data = await fetchJson(baseUrl, `/follow?path=${encodeURIComponent(path)}`);
       setChildren(s => ({ ...s, [child]: { loading: false, error: null, data } }));
     } catch (e: any) {
       setChildren(s => ({ ...s, [child]: { loading: false, error: e?.message ?? 'Erro ao carregar', data: null } }));
+    }
+  }
+
+  async function postAction(rawPath: string, body?: any, method: 'POST'|'GET'|'PATCH'|'PUT' = 'POST') {
+    setActionMsg(null); setActionErr(null);
+    try {
+      const result = await fetchJson(baseUrl, `/follow`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: cleanRelatedPath(rawPath), method, body: body ?? {} }),
+      });
+      setActionMsg(`Ação enviada com sucesso`);
+      return result;
+    } catch (e: any) {
+      setActionErr(e?.message ?? 'Falha ao executar ação');
+      return null;
     }
   }
 
@@ -168,7 +244,7 @@ function GenericDetail({ baseUrl, resource, item }: { baseUrl: string; resource:
     return (
       <Stack direction="row" spacing={2}>
         <Box sx={{ minWidth: 220 }}><Typography variant="subtitle2">{label}</Typography></Box>
-        <Typography variant="body2">{String(value)}</Typography>
+        <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>{String(value)}</Typography>
       </Stack>
     );
   }
@@ -204,7 +280,113 @@ function GenericDetail({ baseUrl, resource, item }: { baseUrl: string; resource:
     );
   }
 
-  function renderChildData(d: any) {
+  function renderChildData(child: string, d: any) {
+    // Cancel
+    if (child === 'cancel' && d && typeof d === 'object') {
+      const can = d.can_cancel !== false;
+      return (
+        <Stack spacing={2}>
+          <Stack direction="row" spacing={1}>
+            <Chip label={`can_cancel: ${String(!!can)}`} color={can ? 'success' : 'default'} size="small" />
+          </Stack>
+          <Button
+            variant="contained"
+            color="warning"
+            disabled={!can}
+            onClick={async () => { await postAction(related.cancel); }}
+          >
+            Cancelar Job
+          </Button>
+          <CodeSnippet text={JSON.stringify(d, null, 2)} language="json" showCopyButton />
+        </Stack>
+      );
+    }
+
+    // Relaunch
+    if (child === 'relaunch' && d && typeof d === 'object') {
+      return (
+        <Stack spacing={2}>
+          <Typography variant="body2">Relançar este job com as mesmas opções.</Typography>
+          <Button
+            variant="contained"
+            onClick={async () => { await postAction(related.relaunch); }}
+          >
+            Relançar
+          </Button>
+          <CodeSnippet text={JSON.stringify(d, null, 2)} language="json" showCopyButton />
+        </Stack>
+      );
+    }
+
+    // Create Schedule
+    if (child === 'create_schedule' && d && typeof d === 'object') {
+      const can = d.can_schedule !== false;
+      return (
+        <Stack spacing={2}>
+          <Stack direction="row" spacing={1}>
+            <Chip label={`can_schedule: ${String(!!can)}`} color={can ? 'success' : 'default'} size="small" />
+          </Stack>
+          <Typography variant="body2">Prompts:</Typography>
+          <CodeSnippet text={JSON.stringify(d.prompts ?? {}, null, 2)} language="json" showCopyButton />
+          {related.job_template ? (
+            <Button variant="outlined" disabled={!can}
+              onClick={() => setScheduleDialog({ open: true, path: related.job_template.replace(/\/+$/, '') + '/schedules/' })}>
+              Criar agendamento simples (exemplo)
+            </Button>
+          ) : null}
+        </Stack>
+      );
+    }
+
+    // STDOUT (texto)
+    if (child === 'stdout') {
+      if (isText(d)) return <CodeSnippet text={d.text} language="bash" showCopyButton />;
+      return <CodeSnippet text={JSON.stringify(d ?? {}, null, 2)} language="json" showCopyButton />;
+    }
+
+    // === Activity Stream (layout custom) ===
+    if (child === 'activity_stream') {
+      const rows = (isPaged(d) ? d.results : Array.isArray(d) ? d : [d]).map((ev: any) => ({
+        id: ev.id,
+        type: ev.object1 || ev.object_type || ev.type || '',
+        timestamp: ev.timestamp ? fmtDate(ev.timestamp) :
+                   ev.created ? fmtDate(ev.created) :
+                   ev.modified ? fmtDate(ev.modified) : '',
+        operation: ev.operation || '',
+        changes: summarizeChanges(ev.changes),
+        object1: ev.object1 ?? '',
+        object2: ev.object2 ?? '',
+        object_association: ev.object_association ?? '',
+      }));
+
+      return (
+        <Table
+          title=""
+          options={{ paging: true, pageSize: 8, search: false, toolbar: false }}
+          columns={[
+            { title: 'ID', field: 'id', width: '80px' },
+            { title: 'Type', field: 'type' },
+            { title: 'Timestamp', field: 'timestamp' },
+            { title: 'Operation', field: 'operation' },
+            {
+              title: 'Changes',
+              field: 'changes',
+              render: (row: any) => (
+                <Box sx={{ whiteSpace: 'pre-wrap', fontFamily: 'monospace', maxWidth: 420 }}>
+                  {row.changes}
+                </Box>
+              ),
+            },
+            { title: 'Object1', field: 'object1' },
+            { title: 'Object2', field: 'object2' },
+            { title: 'Object Association', field: 'object_association' },
+          ]}
+          data={rows}
+        />
+      );
+    }
+
+    // Demais formatos
     if (isPaged(d)) {
       const rows = mapRowsPretty(d.results || []);
       return (
@@ -264,32 +446,73 @@ function GenericDetail({ baseUrl, resource, item }: { baseUrl: string; resource:
         )}
 
         {tab === 1 && (
-          relatedKeys.length === 0 ? <Typography variant="body2">Sem relacionamentos conhecidos.</Typography> :
-            <Box>
-              {relatedKeys.map(child => {
-                const st = children[child];
-                return (
-                  <Accordion
-                    key={child}
-                    onChange={(_, expanded) => expanded && !st?.data && !st?.loading && loadChild(child)}
-                  >
-                    <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-                      <Typography sx={{ textTransform: 'capitalize' }}>{child.replace(/_/g, ' ')}</Typography>
-                    </AccordionSummary>
-                    <AccordionDetails>
-                      {st?.loading ? <Progress /> :
-                        st?.error ? <Alert severity="error">{st.error}</Alert> :
-                          st?.data ? renderChildData(st.data) :
-                            <Button variant="outlined" onClick={() => loadChild(child)}>Carregar</Button>}
-                    </AccordionDetails>
-                  </Accordion>
-                );
-              })}
-            </Box>
+          <>
+            {relatedKeys.length === 0 ? (
+              <Typography variant="body2">Sem relacionamentos conhecidos.</Typography>
+            ) : (
+              <Box>
+                {relatedKeys.map(child => {
+                  const st = children[child];
+                  return (
+                    <Accordion
+                      key={child}
+                      onChange={(_, expanded) => expanded && !st?.data && !st?.loading && loadChild(child)}
+                    >
+                      <AccordionSummary expandIcon={<ExpandMoreIcon />}>
+                        <Typography sx={{ textTransform: 'capitalize' }}>{child.replace(/_/g, ' ')}</Typography>
+                      </AccordionSummary>
+                      <AccordionDetails>
+                        {st?.loading ? <Progress /> :
+                          st?.error ? <Alert severity="error">{st.error}</Alert> :
+                            st?.data ? renderChildData(child, st.data) :
+                              <Button variant="outlined" onClick={() => loadChild(child)}>Carregar</Button>}
+                      </AccordionDetails>
+                    </Accordion>
+                  );
+                })}
+              </Box>
+            )}
+          </>
         )}
 
         {tab === 2 && (<pre style={{ whiteSpace: 'pre-wrap' }}>{JSON.stringify(item, null, 2)}</pre>)}
       </Box>
+
+      {/* Dialog simples para criar um schedule de exemplo */}
+      <Dialog open={scheduleDialog.open} onClose={() => setScheduleDialog({ open: false })} fullWidth maxWidth="sm">
+        <DialogTitle>Novo agendamento (exemplo)</DialogTitle>
+        <DialogContent dividers>
+          <Typography variant="body2" sx={{ mb: 1 }}>
+            Este exemplo cria um agendamento diário às 09:00 (UTC) para o Job Template.
+          </Typography>
+          <CodeSnippet
+            language="json"
+            text={JSON.stringify({
+              name: 'Daily 09:00',
+              rrule: 'DTSTART:20250101T090000Z RRULE:FREQ=DAILY;INTERVAL=1',
+              enabled: true,
+            }, null, 2)}
+            showCopyButton
+          />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setScheduleDialog({ open: false })}>Fechar</Button>
+          <Button
+            variant="contained"
+            onClick={async () => {
+              if (!scheduleDialog.path) return;
+              await postAction(scheduleDialog.path, {
+                name: 'Daily 09:00',
+                rrule: 'DTSTART:20250101T090000Z RRULE:FREQ=DAILY;INTERVAL=1',
+                enabled: true,
+              }, 'POST');
+              setScheduleDialog({ open: false });
+            }}
+          >
+            Criar
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 }
@@ -317,7 +540,7 @@ function StatCard({ title, value, help }: { title: string; value?: number|string
 function pickFirstMetric(metrics: PromMetric[], candidates: string[]): PromMetric | undefined {
   const set = new Set(metrics.map(m => m.name));
   for (const c of candidates) if (set.has(c)) return metrics.find(m => m.name === c);
-  return metrics.find(m => candidates.some(c => m.name.includes(c)));
+  return metrics.find(m => candidates.some(cc => m.name.includes(cc)));
 }
 
 function MetricsTab({ baseUrl }: { baseUrl: string }) {
@@ -339,7 +562,6 @@ function MetricsTab({ baseUrl }: { baseUrl: string }) {
     }
   })(); }, [baseUrl]);
 
-  // Totais
   const totals = React.useMemo(() => {
     const names = (keys: string[]) => pickFirstMetric(metrics, keys);
     return {
@@ -353,7 +575,6 @@ function MetricsTab({ baseUrl }: { baseUrl: string }) {
     };
   }, [metrics]);
 
-  // KPIs (success rate, running, pending)
   const kpis = React.useMemo(() => {
     const status = metrics.find(m => m.name === 'awx_status_total');
     const sum = (s: string) =>
@@ -368,7 +589,6 @@ function MetricsTab({ baseUrl }: { baseUrl: string }) {
     return { successRate, running, pending };
   }, [metrics]);
 
-  // Capacidade por nó (Capacity/Consumed/Remaining/Used%)
   const instRows = React.useMemo(() => {
     const cap = metrics.find(m => m.name === 'awx_instance_capacity')?.samples ?? [];
     const cons = metrics.find(m => m.name === 'awx_instance_consumed_capacity')?.samples ?? [];
@@ -403,7 +623,6 @@ function MetricsTab({ baseUrl }: { baseUrl: string }) {
     <Box>
       {loading ? <Progress/> : error ? <Alert severity="error">{error}</Alert> : (
         <>
-          {/* HIGHLIGHTS */}
           <Typography variant="h6" sx={{ mb: 1 }}>Highlights</Typography>
           <Grid container spacing={2} sx={{ mb: 2 }}>
             <Grid item xs={12} sm={6} md={3}><StatCard title="Organizations" value={totals.organizations?.samples?.[0]?.value} /></Grid>
@@ -418,7 +637,6 @@ function MetricsTab({ baseUrl }: { baseUrl: string }) {
             <Grid item xs={12} sm={6} md={3}><StatCard title="Pending jobs" value={kpis.pending ?? '—'} /></Grid>
           </Grid>
 
-          {/* CAPACIDADE POR NÓ */}
           {instRows.length ? (
             <Box sx={{ mb: 3 }}>
               <Typography variant="h6" sx={{ mb: 1 }}>Instance Capacity</Typography>
@@ -447,7 +665,6 @@ function MetricsTab({ baseUrl }: { baseUrl: string }) {
             </Box>
           ) : null}
 
-          {/* EXPLORER DE MÉTRICAS */}
           <Typography variant="h6" sx={{ mb: 1 }}>Metrics Explorer</Typography>
           <Stack direction="row" spacing={2} sx={{ mb: 2 }}>
             <TextField size="small" label="filtrar por nome" value={filter} onChange={e=>setFilter(e.target.value)} />
@@ -487,9 +704,7 @@ function MetricsTab({ baseUrl }: { baseUrl: string }) {
                       { title: 'ts', field: 'ts' },
                     ]}
                     data={selected.samples.map(s => ({
-                      ...s.labels,
-                      value: s.value,
-                      ts: s.ts ? fmtDate(new Date(s.ts).toISOString()) : '',
+                      ...s.labels, value: s.value, ts: s.ts ? fmtDate(new Date(s.ts).toISOString()) : '',
                     }))}
                   />
                 )}
@@ -697,9 +912,7 @@ export const AapPage = () => {
           </>
         )}
 
-        {tab === 4 && (
-          <MetricsTab baseUrl={aapBase}/>
-        )}
+        {tab === 4 && <MetricsTab baseUrl={aapBase}/>}
 
         <Drawer
           anchor="right"

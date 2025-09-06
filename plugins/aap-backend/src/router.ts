@@ -55,7 +55,20 @@ const CHILDREN: Record<string, Record<string, string>> = {
     variable_data: 'api/v2/hosts/{id}/variable_data/',
   },
   jobs: {
+    project: 'api/v2/jobs/{id}/project/',
+    organization: 'api/v2/jobs/{id}/organization/',
+    inventory: 'api/v2/jobs/{id}/inventory/',
+    unified_job_template: 'api/v2/jobs/{id}/unified_job_template/',
+    credentials: 'api/v2/jobs/{id}/credentials/',
+    execution_environment: 'api/v2/jobs/{id}/execution_environment/',
     job_events: 'api/v2/jobs/{id}/job_events/',
+    job_host_summaries: 'api/v2/jobs/{id}/job_host_summaries/',
+    activity_stream: 'api/v2/jobs/{id}/activity_stream/',
+    notifications: 'api/v2/jobs/{id}/notifications/',
+    create_schedule: 'api/v2/jobs/{id}/create_schedule/',
+    job_template: 'api/v2/jobs/{id}/job_template/',
+    cancel: 'api/v2/jobs/{id}/cancel/',
+    relaunch: 'api/v2/jobs/{id}/relaunch/',
     stdout: 'api/v2/jobs/{id}/stdout/',
   },
 };
@@ -85,7 +98,6 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
 
   const httpsAgent = new https.Agent({ rejectUnauthorized });
 
-  // Não force Content-Type nos GETs
   async function aapFetch(path: string, init?: any) {
     const url = path.startsWith('http')
       ? path
@@ -94,15 +106,11 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
       Authorization: `Bearer ${token}`,
       ...(init?.headers ?? {}),
     };
-    const res = await fetch(url, {
-      agent: httpsAgent,
-      headers,
-      ...init,
-    });
+    const res = await fetch(url, { agent: httpsAgent, headers, ...init });
     return res;
   }
 
-  // Debug: quem sou eu (confirma usuário do token)
+  // ---------- Debug ----------
   router.get('/whoami', async (_req, res) => {
     const r = await aapFetch('api/v2/me/');
     const body = await r.text().catch(() => '');
@@ -110,7 +118,7 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
     res.status(r.status).type(ct || 'application/json').send(body);
   });
 
-  // Básicos
+  // ---------- Básicos ----------
   router.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
   router.get('/ping', async (_req, res) => {
@@ -145,7 +153,7 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
     res.status(r.status).json(await r.json().catch(() => ({})));
   });
 
-  // Explorer genérico
+  // ---------- Explorer genérico ----------
   router.get('/resource/:name', async (req, res) => {
     const name = String(req.params.name);
     const basePath = RESOURCES[name];
@@ -183,49 +191,95 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
       if (Array.isArray(v)) v.forEach(x => sp.append(k, String(x)));
       else if (v !== undefined) sp.set(k, String(v));
     }
-    const path = tpl.replace('{id}', encodeURIComponent(id)) + (sp.toString() ? `?${sp.toString()}` : '');
+    let path = tpl.replace('{id}', encodeURIComponent(id)) + (sp.toString() ? `?${sp.toString()}` : '');
+    // stdout: forçar texto
+    if (/\/stdout\/?$/.test(path) && !/[?&]format=/.test(path)) {
+      path += (path.includes('?') ? '&' : '?') + 'format=txt';
+    }
 
     const r = await aapFetch(path);
     const contentType = r.headers.get('content-type') ?? '';
     let body: any;
     try {
-      if (contentType.includes('application/json')) body = await r.json();
+      if (contentType.includes('application/json') || contentType.includes('text/json')) body = await r.json();
       else body = { text: await r.text() };
     } catch {
       body = {};
     }
     res.status(r.status).json(body ?? {});
   });
+
+  // ---------- Follow GET/POST (segue qualquer related api/v2/...) ----------
+  function sanitizeFollowPath(raw: string): string {
+    // tira host se vier absoluto e garante que começa com /api/v2
+    const rel = raw.replace(/^https?:\/\/[^/]+/i, '').replace(/^\/+/, '');
+    if (!/^api\/v2\/.+/i.test(rel)) {
+      throw new Error('Invalid or unsupported follow path');
+    }
+    let path = '/' + rel;
+    // stdout: texto
+    if (/\/stdout\/?$/.test(path) && !/[?&]format=/.test(path)) {
+      path += (path.includes('?') ? '&' : '?') + 'format=txt';
+    }
+    return path;
+  }
+
+  async function doFollow(path: string, init?: RequestInit) {
+    // usa URL para codificar espaços/utf8 corretamente
+    const full = new URL(path, controllerUrl).toString();
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      ...(init?.headers ?? {}),
+    };
+    return fetch(full, { agent: httpsAgent, headers, ...init });
+  }
 
   router.get('/follow', async (req, res) => {
-    const raw = String(req.query.path || '');
-    const path = raw.replace(/^https?:\/\/[^/]+/i, '').replace(/^\/+/, '');
-    if (!/^api\/v2\/[a-zA-Z0-9_\/\-]+\/?$/i.test(path)) {
-      return res.status(400).json({ error: 'Invalid or unsupported follow path' });
-    }
-    const r = await aapFetch(path);
-    const contentType = r.headers.get('content-type') ?? '';
-    let body: any;
     try {
-      if (contentType.includes('application/json')) body = await r.json();
-      else body = { text: await r.text() };
-    } catch {
-      body = {};
+      const raw = String(req.query.path || '');
+      const path = sanitizeFollowPath(raw);
+      const r = await doFollow(path);
+      const ct = r.headers.get('content-type') ?? '';
+      let body: any;
+      try {
+        if (ct.includes('application/json') || ct.includes('text/json')) body = await r.json();
+        else body = { text: await r.text() };
+      } catch {
+        body = {};
+      }
+      res.status(r.status).json(body ?? {});
+    } catch (e: any) {
+      res.status(400).json({ error: e?.message ?? 'Invalid follow path' });
     }
-    res.status(r.status).json(body ?? {});
   });
 
-  router.post('/resource/projects/:id/update', async (req, res) => {
-    const id = String(req.params.id);
-    const r = await aapFetch(`api/v2/projects/${encodeURIComponent(id)}/update/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    res.status(r.status).json(await r.json().catch(() => ({})));
+  router.post('/follow', async (req, res) => {
+    try {
+      const raw = String(req.body?.path || '');
+      const method = String(req.body?.method || 'POST').toUpperCase();
+      const bodyObj = req.body?.body ?? {};
+      const path = sanitizeFollowPath(raw);
+
+      const r = await doFollow(path, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: (method === 'GET' || method === 'HEAD') ? undefined : JSON.stringify(bodyObj),
+      });
+      const ct = r.headers.get('content-type') ?? '';
+      let body: any;
+      try {
+        if (ct.includes('application/json') || ct.includes('text/json')) body = await r.json();
+        else body = { text: await r.text() };
+      } catch {
+        body = {};
+      }
+      res.status(r.status).json(body ?? {});
+    } catch (e: any) {
+      res.status(400).json({ error: e?.message ?? 'Invalid follow path' });
+    }
   });
 
-  // --- Métricas (com fallbacks) ---
+  // ---------- Métricas ----------
   function parsePrometheusText(text: string) {
     type Sample = { labels: Record<string, string>; value: number; ts?: number };
     type Metric = { name: string; help?: string; type?: string; samples: Sample[] };
