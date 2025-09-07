@@ -37,6 +37,11 @@ import { RequirePermission } from '@backstage/plugin-permission-react';
 import { catalogEntityCreatePermission } from '@backstage/plugin-catalog-common/alpha';
 import { NotificationsPage } from '@backstage/plugin-notifications';
 import { SignalsDisplay } from '@backstage/plugin-signals';
+
+// Auth APIRef do GitHub para o SignInPage
+import { githubAuthApiRef } from '@backstage/core-plugin-api';
+
+// >>> Import da página do plugin AAP
 import { AapPage } from '@internal/plugin-aap';
 
 const app = createApp({
@@ -59,7 +64,19 @@ const app = createApp({
     });
   },
   components: {
-    SignInPage: props => <SignInPage {...props} auto providers={['guest']} />,
+    // Força somente GitHub; 'auto' redireciona direto para o fluxo OAuth
+    SignInPage: props => (
+      <SignInPage
+        {...props}
+        auto
+        provider={{
+          id: 'github-auth-provider',
+          title: 'GitHub',
+          message: 'Sign in using GitHub',
+          apiRef: githubAuthApiRef,
+        }}
+      />
+    ),
   },
 });
 
@@ -73,15 +90,14 @@ const routes = (
     >
       {entityPage}
     </Route>
+
     <Route path="/docs" element={<TechDocsIndexPage />} />
-    <Route
-      path="/docs/:namespace/:kind/:name/*"
-      element={<TechDocsReaderPage />}
-    >
+    <Route path="/docs/:namespace/:kind/:name/*" element={<TechDocsReaderPage />}>
       <TechDocsAddons>
         <ReportIssue />
       </TechDocsAddons>
     </Route>
+
     <Route path="/create" element={<ScaffolderPage />} />
     <Route path="/api-docs" element={<ApiExplorerPage />} />
     <Route
@@ -92,12 +108,16 @@ const routes = (
         </RequirePermission>
       }
     />
+
     <Route path="/search" element={<SearchPage />}>
       {searchPage}
     </Route>
+
     <Route path="/settings" element={<UserSettingsPage />} />
     <Route path="/catalog-graph" element={<CatalogGraphPage />} />
     <Route path="/notifications" element={<NotificationsPage />} />
+
+    {/* >>> Rota do plugin AAP */}
     <Route path="/aap" element={<AapPage />} />
   </FlatRoutes>
 );

@@ -1,0 +1,10 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: ${{ values.componentId }}
+  description: ${{ values.description }}
+spec:
+  type: service
+  owner: ${{ values.owner }}
+  system: ${{ values.system | default('aap') }}
+  lifecycle: experimental

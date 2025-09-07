@@ -1,0 +1,145 @@
+apiVersion: scaffolder.backstage.io/v1beta3
+kind: Template
+metadata:
+  name: aap-project
+  title: AAP Project (Inventory + Job Template + CI/CD)
+  description: Gera um projeto Ansible com inventário básico, cria/garante recursos no AAP e faz deploy/launch via GitHub Actions.
+spec:
+  owner: platform-team
+  type: service
+
+  parameters:
+    - title: Informações do componente
+      required: [componentId, description, owner]
+      properties:
+        componentId:
+          title: Component ID
+          type: string
+          description: Nome curto do componente (sem espaços)
+          ui:
+            autofocus: true
+        description:
+          title: Descrição
+          type: string
+        owner:
+          title: Owner (Group ou User)
+          type: string
+          description: "Ex.: group:platform"
+        system:
+          title: System (opcional)
+          type: string
+          description: "Ex.: aap"
+
+    - title: Repositório (GitHub)
+      required: [repoHost, repoOwner, repoName, visibility]
+      properties:
+        repoHost:
+          title: Host
+          type: string
+          enum: [github.com]
+          default: github.com
+        repoOwner:
+          title: Owner/Org no GitHub
+          type: string
+          description: "Org onde o repositório será criado"
+          enum: [org-tests-ca]          # 👈 trava a org
+          default: org-tests-ca
+          ui:
+            options:
+              disabled: true            # 👈 evita edição acidental na UI
+        repoName:
+          title: Nome do repositório
+          type: string
+          description: "Ex.: meu-repo"
+          default: "${{ parameters.componentId }}"
+        visibility:
+          title: Visibilidade do repositório
+          type: string
+          enum: [public, internal, private]
+          default: internal
+
+    - title: Parâmetros AAP
+      required: [aapControllerUrl, aapOrganization, aapInventoryName, aapProjectName, aapJobTemplateName]
+      properties:
+        aapControllerUrl:
+          title: AAP Controller URL
+          type: string
+          default: https://aap.lab.local
+        aapOrganization:
+          title: Organization (AAP)
+          type: string
+          default: Default
+        aapInventoryName:
+          title: Inventory name
+          type: string
+          default: my-inventory
+        aapProjectName:
+          title: Project name
+          type: string
+          default: my-project
+        aapJobTemplateName:
+          title: Job Template name
+          type: string
+          default: my-job-template
+        aapCredentialId:
+          title: Credential ID (opcional)
+          type: string
+        aapExecutionEnvironmentId:
+          title: Execution Environment ID (opcional)
+          type: string
+        hosts:
+          title: Hosts (um por linha)
+          type: array
+          items:
+            type: string
+          ui:
+            options:
+              addable: true
+              orderable: false
+              removable: true
+
+  steps:
+    - id: fetch-base
+      name: Preparar skeleton
+      action: fetch:template
+      input:
+        url: ./skeleton
+        values:
+          componentId: ${{ parameters.componentId }}
+          description: ${{ parameters.description }}
+          owner: ${{ parameters.owner }}
+          system: ${{ parameters.system }}
+          aap:
+            controllerUrl: ${{ parameters.aapControllerUrl }}
+            organization: ${{ parameters.aapOrganization }}
+            inventoryName: ${{ parameters.aapInventoryName }}
+            projectName: ${{ parameters.aapProjectName }}
+            jobTemplateName: ${{ parameters.aapJobTemplateName }}
+            credentialId: ${{ parameters.aapCredentialId }}
+            executionEnvironmentId: ${{ parameters.aapExecutionEnvironmentId }}
+          hosts: ${{ parameters.hosts }}
+
+    - id: publish
+      name: Publicar no GitHub
+      action: publish:github
+      input:
+        # 🔒 sempre cria na organização org-tests-ca
+        repoUrl: ${{ parameters.repoHost }}?owner=${{ parameters.repoOwner }}&repo=${{ parameters.repoName }}
+        description: ${{ parameters.description }}
+        repoVisibility: ${{ parameters.visibility }}
+        defaultBranch: main
+        protectDefaultBranch: false
+
+    - id: register
+      name: Registrar no catálogo
+      action: catalog:register
+      input:
+        repoContentsUrl: ${{ steps.publish.output.repoContentsUrl }}
+        catalogInfoPath: /catalog-info.yaml
+
+  output:
+    links:
+      - title: Repositório
+        url: ${{ steps.publish.output.remoteUrl }}
+      - title: Catalog Info
+        url: ${{ steps.register.output.catalogEntityRef }}

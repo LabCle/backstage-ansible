@@ -1,5 +1,9 @@
 // plugins/aap/src/plugin.ts
-import { createPlugin, createRouteRef, createRoutableExtension } from '@backstage/core-plugin-api';
+import {
+  createPlugin,
+  createRouteRef,
+  createRoutableExtension,
+} from '@backstage/core-plugin-api';
 
 export const aapRouteRef = createRouteRef({ id: 'aap-root' });
 

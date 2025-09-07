@@ -48,6 +48,7 @@ import {
   RELATION_HAS_PART,
   RELATION_PART_OF,
   RELATION_PROVIDES_API,
+  Entity, // <- tipo da entidade para o predicado
 } from '@backstage/catalog-model';
 
 import { TechDocsAddons } from '@backstage/plugin-techdocs-react';
@@ -57,6 +58,9 @@ import {
   EntityKubernetesContent,
   isKubernetesAvailable,
 } from '@backstage/plugin-kubernetes';
+
+// >>> A aba do plugin AAP
+import { EntityAapContent } from '@internal/plugin-aap';
 
 const techdocsContent = (
   <EntityTechdocsContent>
@@ -95,6 +99,16 @@ const cicdContent = (
     </EntitySwitch.Case>
   </EntitySwitch>
 );
+
+// Predicado para exibir a aba AAP
+// Mostramos se: spec.system === 'aap' OU anotação aap.redhat.com/project presente.
+// (Dentro do EntityAapContent, o Project do AAP é resolvido por metadata.name, podendo
+//  ser sobrescrito pela anotação `aap.redhat.com/project`.)
+const isAapEntity = (e: Entity) => {
+  const sys = (e as any)?.spec?.system;
+  const ann = e?.metadata?.annotations ?? {};
+  return sys === 'aap' || Boolean(ann['aap.redhat.com/project']);
+};
 
 const entityWarningContent = (
   <>
@@ -149,6 +163,24 @@ const serviceEntityPage = (
       {overviewContent}
     </EntityLayout.Route>
 
+    {/* Aba AAP para serviços */}
+    <EntityLayout.Route path="/aap" title="AAP">
+      <EntitySwitch>
+        <EntitySwitch.Case if={isAapEntity}>
+          <EntityAapContent />
+        </EntitySwitch.Case>
+        <EntitySwitch.Case>
+          <EmptyState
+            title="AAP não configurado"
+            description={
+              'Defina `spec.system: aap` ou a anotação `aap.redhat.com/project` ' +
+              'para habilitar esta aba.'
+            }
+          />
+        </EntitySwitch.Case>
+      </EntitySwitch>
+    </EntityLayout.Route>
+
     <EntityLayout.Route path="/ci-cd" title="CI/CD">
       {cicdContent}
     </EntityLayout.Route>
@@ -195,6 +227,24 @@ const websiteEntityPage = (
       {overviewContent}
     </EntityLayout.Route>
 
+    {/* Aba AAP também disponível em websites, se aplicável */}
+    <EntityLayout.Route path="/aap" title="AAP">
+      <EntitySwitch>
+        <EntitySwitch.Case if={isAapEntity}>
+          <EntityAapContent />
+        </EntitySwitch.Case>
+        <EntitySwitch.Case>
+          <EmptyState
+            title="AAP não configurado"
+            description={
+              'Defina `spec.system: aap` ou a anotação `aap.redhat.com/project` ' +
+              'para habilitar esta aba.'
+            }
+          />
+        </EntitySwitch.Case>
+      </EntitySwitch>
+    </EntityLayout.Route>
+
     <EntityLayout.Route path="/ci-cd" title="CI/CD">
       {cicdContent}
     </EntityLayout.Route>
@@ -235,6 +285,24 @@ const defaultEntityPage = (
   <EntityLayout>
     <EntityLayout.Route path="/" title="Overview">
       {overviewContent}
+    </EntityLayout.Route>
+
+    {/* Mantemos a aba AAP também no default */}
+    <EntityLayout.Route path="/aap" title="AAP">
+      <EntitySwitch>
+        <EntitySwitch.Case if={isAapEntity}>
+          <EntityAapContent />
+        </EntitySwitch.Case>
+        <EntitySwitch.Case>
+          <EmptyState
+            title="AAP não configurado"
+            description={
+              'Defina `spec.system: aap` ou a anotação `aap.redhat.com/project` ' +
+              'para habilitar esta aba.'
+            }
+          />
+        </EntitySwitch.Case>
+      </EntitySwitch>
     </EntityLayout.Route>
 
     <EntityLayout.Route path="/docs" title="Docs">

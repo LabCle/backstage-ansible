@@ -3,8 +3,13 @@
 apiVersion: backstage.io/v1alpha1
 kind: User
 metadata:
-  name: guest
+  name: clecioantao                 # precisa bater com o login do GitHub
+  annotations:
+    github.com/user-login: clecioantao
 spec:
+  profile:
+    displayName: Clécio Antão
+    email: clecio.antao@gmail.com
   memberOf: [guests]
 ---
 # https://backstage.io/docs/features/software-catalog/descriptor-format#kind-group
@@ -15,3 +20,4 @@ metadata:
 spec:
   type: team
   children: []
+  members: [clecioantao]            # precisa bater com o login do GitHub
