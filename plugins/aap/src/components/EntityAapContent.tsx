@@ -1,522 +1,457 @@
 // plugins/aap/src/components/EntityAapContent.tsx
 import React from 'react';
-import { useEntity } from '@backstage/plugin-catalog-react';
-import { discoveryApiRef, useApi } from '@backstage/core-plugin-api';
 import {
   Content,
-  InfoCard,
+  Header,
+  Page,
   Progress,
   Table,
 } from '@backstage/core-components';
+import { discoveryApiRef, useApi } from '@backstage/core-plugin-api';
+import { useEntity } from '@backstage/plugin-catalog-react';
 
 import {
   Box,
+  Grid,
+  Paper,
+  Typography,
+  IconButton,
+  Chip,
+  Button,
+  Tooltip,
+  Divider,
   Tabs,
   Tab,
-  Grid,
-  IconButton,
-  Tooltip,
-  Drawer,
-  Typography,
-  Divider,
-  Chip,
-  Stack,
-  Snackbar,
-} from '@mui/material';
-import Alert from '@mui/material/Alert';
+} from '@material-ui/core';
+import RefreshIcon from '@material-ui/icons/Refresh';
+import SyncIcon from '@material-ui/icons/Sync';
+import OpenInNewIcon from '@material-ui/icons/OpenInNew';
+import Alert from '@material-ui/lab/Alert';
 
-import RefreshIcon from '@mui/icons-material/Refresh';
-import OpenInNewIcon from '@mui/icons-material/OpenInNew';
-
-// ----------------------- Utils -----------------------
-
-function fmtDate(input?: string | null): string {
-  if (!input) return '-';
-  const d = new Date(input);
-  if (Number.isNaN(d.getTime())) return '-';
-  const dd = String(d.getDate()).padStart(2, '0');
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  return `${dd}/${mm} ${hh}:${mi}`;
-}
-
-function durationSec(started?: string | null, finished?: string | null): string {
-  if (!started || !finished) return '-';
-  const t1 = new Date(started).getTime();
-  const t2 = new Date(finished).getTime();
-  if (Number.isNaN(t1) || Number.isNaN(t2) || t2 < t1) return '-';
-  const s = Math.round((t2 - t1) / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  const r = s % 60;
-  if (m < 60) return `${m}m${r ? ` ${r}s` : ''}`;
-  const h = Math.floor(m / 60);
-  const rm = m % 60;
-  return `${h}h${rm ? ` ${rm}m` : ''}`;
-}
-
-function statusChip(status?: string) {
-  const s = (status || '').toLowerCase();
-  const color:
-    | 'default'
-    | 'primary'
-    | 'success'
-    | 'error'
-    | 'warning'
-    | 'info' = s === 'successful'
-    ? 'success'
-    : s === 'failed' || s === 'error' || s === 'canceled'
-    ? 'error'
-    : s === 'running' || s === 'pending' || s === 'waiting'
-    ? 'info'
-    : 'default';
-  return <Chip size="small" label={status ?? '-'} color={color} />;
-}
-
-async function fetchJson(url: string, init?: RequestInit) {
-  const r = await fetch(url, {
-    cache: 'no-store',
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
-  });
-  const ct = r.headers.get('content-type') || '';
-  const body = ct.includes('json') ? await r.json().catch(() => ({})) : await r.text();
-  if (!r.ok) {
-    const msg = typeof body === 'string' ? body : JSON.stringify(body);
-    throw new Error(`HTTP ${r.status} - ${msg}`);
-  }
-  return body;
-}
-
-// ----------------------- Types (parciais) -----------------------
-
-type AapList<T> = { count?: number; results?: T[] };
-type AapProject = { id: number; name: string };
-type AapInventory = { id: number; name: string; organization?: number | { id: number; name: string } };
-type AapJobTemplate = {
-  id: number;
-  name: string;
-  playbook?: string;
-  inventory?: number | null;
-  project?: number | null;
-  summary_fields?: {
-    inventory?: { id: number; name: string } | null;
-    project?: { id: number; name: string } | null;
-  };
+type AapListResponse<T = any> = {
+  count?: number;
+  next?: string | null;
+  previous?: string | null;
+  results?: T[];
 };
-type AapJob = {
+
+type Job = {
   id: number;
   name: string;
   status?: string;
   started?: string | null;
   finished?: string | null;
-  elapsed?: number;
-  inventory?: number | null;
-  job_template?: number | null;
-  playbook?: string | null;
-  summary_fields?: {
-    inventory?: { id: number; name: string } | null;
-    job_template?: { id: number; name: string } | null;
-  };
+  elapsed?: number | null;
+  summary_fields?: any;
 };
 
-// ----------------------- Drawer Details -----------------------
+type JobTemplate = {
+  id: number;
+  name: string;
+  playbook?: string | null;
+  summary_fields?: any;
+};
 
-function KV({ label, value }: { label: string; value?: React.ReactNode }) {
+type Project = {
+  id: number;
+  name: string;
+  scm_type?: string | null;
+  scm_url?: string | null;
+  scm_branch?: string | null;
+  created?: string | null;
+  modified?: string | null;
+};
+
+type ProjectUpdate = {
+  id: number;
+  status?: string;
+  finished?: string | null;
+  scm_revision?: string | null;
+};
+
+async function fetchJson(baseUrl: string, path: string, init?: RequestInit) {
+  const r = await fetch(`${baseUrl}${path}`, init);
+  if (!r.ok) {
+    const text = await r.text().catch(() => '');
+    throw new Error(`HTTP ${r.status} - ${text}`);
+  }
+  if (r.status === 204) return {};
+  return r.json();
+}
+
+function formatDate(s?: string | null) {
+  if (!s) return '-';
+  try {
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return s;
+    return d.toLocaleString();
+  } catch {
+    return s;
+  }
+}
+
+function formatSeconds(n?: number | null) {
+  if (n === undefined || n === null) return '-';
+  if (n < 60) return `${Math.round(n)}s`;
+  const m = Math.floor(n / 60);
+  const s = Math.round(n % 60);
+  return `${m}m ${s}s`;
+}
+
+function TabPanel(props: { value: number; index: number; children: React.ReactNode }) {
+  const { value, index, children } = props;
   return (
-    <Box display="flex" justifyContent="space-between" py={0.5}>
-      <Typography variant="body2" sx={{ color: 'text.secondary' }}>
-        {label}
-      </Typography>
-      <Typography variant="body2" sx={{ ml: 2, textAlign: 'right' }}>
-        {value ?? '-'}
-      </Typography>
-    </Box>
+    <div role="tabpanel" hidden={value !== index} aria-labelledby={`aap-tab-${index}`}>
+      {value === index && <Box mt={2}>{children}</Box>}
+    </div>
   );
 }
 
-function JobDetails({
-  job,
-  invName,
-  jtName,
-}: {
-  job: AapJob;
-  invName?: string;
-  jtName?: string;
-}) {
-  return (
-    <Box sx={{ width: 420, p: 2 }}>
-      <Typography variant="h6" gutterBottom>
-        Job #{job.id}
-      </Typography>
-      <Divider sx={{ mb: 2 }} />
-      <Stack spacing={1}>
-        <KV label="Nome" value={job.name} />
-        <KV label="Status" value={statusChip(job.status)} />
-        <KV label="Iniciado" value={fmtDate(job.started)} />
-        <KV label="Finalizado" value={fmtDate(job.finished)} />
-        <KV label="Duração" value={durationSec(job.started, job.finished)} />
-        <KV label="Playbook" value={job.playbook || '-'} />
-        <KV label="Template" value={jtName || job.summary_fields?.job_template?.name || job.job_template || '-'} />
-        <KV label="Inventário" value={invName || job.summary_fields?.inventory?.name || job.inventory || '-'} />
-      </Stack>
-    </Box>
-  );
-}
-
-function JTDetails({
-  jt,
-  invName,
-  projName,
-}: {
-  jt: AapJobTemplate;
-  invName?: string;
-  projName?: string;
-}) {
-  return (
-    <Box sx={{ width: 420, p: 2 }}>
-      <Typography variant="h6" gutterBottom>
-        Job Template #{jt.id}
-      </Typography>
-      <Divider sx={{ mb: 2 }} />
-      <Stack spacing={1}>
-        <KV label="Nome" value={jt.name} />
-        <KV label="Playbook" value={jt.playbook || '-'} />
-        <KV
-          label="Projeto"
-          value={projName || jt.summary_fields?.project?.name || jt.project || '-'}
-        />
-        <KV
-          label="Inventário"
-          value={invName || jt.summary_fields?.inventory?.name || jt.inventory || '-'}
-        />
-      </Stack>
-    </Box>
-  );
-}
-
-// ----------------------- Main Component -----------------------
-
-export function EntityAapContent() {
+export const EntityAapContent = () => {
+  const discoveryApi = useApi(discoveryApiRef);
   const { entity } = useEntity();
-  const discovery = useApi(discoveryApiRef);
+  const projectName = entity?.metadata?.name ?? '';
 
+  // abas
   const [tab, setTab] = React.useState(0);
 
+  // carregamento
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
 
-  const [project, setProject] = React.useState<AapProject | null>(null);
-  const [jobs, setJobs] = React.useState<AapJob[]>([]);
-  const [jts, setJts] = React.useState<AapJobTemplate[]>([]);
-  const [inventories, setInventories] = React.useState<AapInventory[]>([]);
+  // dados
+  const [jobs, setJobs] = React.useState<Job[]>([]);
+  const [templates, setTemplates] = React.useState<JobTemplate[]>([]);
+  const [project, setProject] = React.useState<Project | null>(null);
+  const [projectId, setProjectId] = React.useState<number | null>(null);
+  const [playbooks, setPlaybooks] = React.useState<string[]>([]);
+  const [lastUpdate, setLastUpdate] = React.useState<ProjectUpdate | null>(null);
 
-  const invById = React.useMemo(() => {
-    const m = new Map<number, string>();
-    inventories.forEach(i => m.set(i.id, i.name));
-    return m;
-  }, [inventories]);
+  const successfulCount = React.useMemo(
+    () => jobs.filter(j => (j.status ?? '').toLowerCase() === 'successful').length,
+    [jobs],
+  );
+  const failedCount = React.useMemo(
+    () => jobs.filter(j => {
+      const s = (j.status ?? '').toLowerCase();
+      return s === 'failed' || s === 'error' || s === 'canceled';
+    }).length,
+    [jobs],
+  );
 
-  const jtById = React.useMemo(() => {
-    const m = new Map<number, string>();
-    jts.forEach(t => m.set(t.id, t.name));
-    return m;
-  }, [jts]);
-
-  const [drawer, setDrawer] = React.useState<{
-    type: 'job' | 'jt' | null;
-    data?: any;
-  }>({ type: null });
-
-  const [snack, setSnack] = React.useState<{ open: boolean; msg: string; type: 'success' | 'error' }>({
-    open: false,
-    msg: '',
-    type: 'success',
-  });
-  const closeSnack = () => setSnack(s => ({ ...s, open: false }));
-
-  const load = React.useCallback(async () => {
+  async function loadAll() {
+    setLoading(true);
+    setError(null);
     try {
-      setLoading(true);
-      setError(null);
+      const base = await discoveryApi.getBaseUrl('aap');
 
-      const base = await discovery.getBaseUrl('aap');
-      const name = entity.metadata?.name || '';
+      // Summary por nome do projeto (resolve id e filtra jobs/templates)
+      const summary = await fetchJson(
+        base,
+        `/entity/summary?project=${encodeURIComponent(projectName)}`,
+      );
 
-      // 1) Descobrir projeto pelo nome da entidade (sem _ts)
-      const sp = new URLSearchParams({
-        name__exact: name,
-        page_size: '2',
-      });
-      let projResp: AapList<AapProject> = await fetchJson(`${base}/resource/projects?${sp.toString()}`);
-      if (!projResp?.results?.length) {
-        // fallback para name=
-        const sp2 = new URLSearchParams({
-          name,
-          page_size: '2',
-        });
-        projResp = await fetchJson(`${base}/resource/projects?${sp2.toString()}`);
+      const pid: number | null = summary?.project ?? null;
+      setProjectId(pid);
+      setJobs(Array.isArray(summary?.jobs) ? summary.jobs : []);
+      setTemplates(Array.isArray(summary?.job_templates) ? summary.job_templates : []);
+
+      if (pid) {
+        // Project completo
+        const prj = (await fetchJson(base, `/resource/projects/${pid}`)) as Project;
+        setProject(prj);
+
+        // Última atualização
+        const upd = (await fetchJson(
+          base,
+          `/resource/projects/${pid}/updates?order_by=-id&page_size=1`,
+        )) as AapListResponse<ProjectUpdate>;
+        setLastUpdate(
+          Array.isArray(upd?.results) && upd.results.length ? upd.results[0] : null,
+        );
+
+        // Playbooks
+        const pbs = (await fetchJson(base, `/resource/projects/${pid}/playbooks`)) as string[];
+        setPlaybooks(Array.isArray(pbs) ? pbs : []);
+      } else {
+        setProject(null);
+        setLastUpdate(null);
+        setPlaybooks([]);
       }
-      const proj = projResp?.results?.[0] || null;
-      setProject(proj);
-
-      // 2) Em paralelo: job templates (do projeto), jobs (do projeto), inventories
-      const [jtResp, jobsResp, invResp] = await Promise.all([
-        proj
-          ? fetchJson(
-              `${base}/resource/job_templates?${new URLSearchParams({
-                project: String(proj.id),
-                page_size: '50',
-              }).toString()}`,
-            )
-          : Promise.resolve({ results: [] }),
-        proj
-          ? fetchJson(
-              `${base}/resource/jobs?${new URLSearchParams({
-                project: String(proj.id),
-                page_size: '50',
-                order_by: '-finished',
-              }).toString()}`,
-            )
-          : Promise.resolve({ results: [] }),
-        fetchJson(
-          `${base}/resource/inventories?${new URLSearchParams({
-            page_size: '200',
-          }).toString()}`,
-        ),
-      ]);
-
-      setJts(Array.isArray(jtResp?.results) ? jtResp.results : []);
-      setJobs(Array.isArray(jobsResp?.results) ? jobsResp.results : []);
-      setInventories(Array.isArray(invResp?.results) ? invResp.results : []);
     } catch (e: any) {
-      setError(e?.message ?? 'Falha ao carregar dados do AAP');
+      setError(e?.message ?? 'Falha ao carregar informações do AAP');
     } finally {
       setLoading(false);
     }
-  }, [discovery, entity.metadata?.name]);
+  }
 
   React.useEffect(() => {
-    load();
-  }, [load]);
+    loadAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectName]);
 
-  // ----------------------- Overview cards -----------------------
-
-  const jobsSuccessful = React.useMemo(
-    () => jobs.filter(j => (j.status || '').toLowerCase() === 'successful').length,
-    [jobs],
-  );
-  const jobsFailed = React.useMemo(
-    () => jobs.filter(j => ['failed', 'error', 'canceled'].includes((j.status || '').toLowerCase())).length,
-    [jobs],
-  );
-  const lastRun = React.useMemo(() => (jobs.length ? (jobs[0].finished || jobs[0].started) : null), [jobs]);
-
-  // ----------------------- Tables -----------------------
-
-  const jobsColumns = [
-    { title: 'ID', field: 'id', width: '6%' },
-    { title: 'Nome', field: 'name' },
-    {
-      title: 'Status',
-      field: 'status',
-      render: (r: AapJob) => statusChip(r.status),
-      width: '10%',
-    },
-    { title: 'Início', field: 'started', render: (r: AapJob) => fmtDate(r.started), width: '12%' },
-    { title: 'Fim', field: 'finished', render: (r: AapJob) => fmtDate(r.finished), width: '12%' },
-    {
-      title: 'Duração',
-      field: 'elapsed',
-      render: (r: AapJob) => durationSec(r.started, r.finished),
-      width: '10%',
-    },
-    {
-      title: 'Inventário',
-      field: 'inventory',
-      render: (r: AapJob) => r.summary_fields?.inventory?.name || (r.inventory != null ? invById.get(r.inventory) : '-') || '-',
-    },
-    {
-      title: 'Template',
-      field: 'job_template',
-      render: (r: AapJob) => r.summary_fields?.job_template?.name || (r.job_template != null ? jtById.get(r.job_template) : '-') || '-',
-    },
-  ];
-
-  const jtsColumns = [
-    { title: 'ID', field: 'id', width: '8%' },
-    { title: 'Nome', field: 'name' },
-    { title: 'Playbook', field: 'playbook', width: '20%' },
-    {
-      title: 'Inventário',
-      field: 'inventory',
-      render: (r: AapJobTemplate) =>
-        r.summary_fields?.inventory?.name ||
-        (r.inventory != null ? invById.get(r.inventory) : '-') ||
-        '-',
-      width: '20%',
-    },
-  ];
-
-  // ----------------------- Render -----------------------
+  async function handleSyncProject() {
+    if (!projectId) return;
+    try {
+      const base = await discoveryApi.getBaseUrl('aap');
+      await fetchJson(base, `/follow`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: `/api/v2/projects/${projectId}/update/`,
+          method: 'POST',
+          body: {},
+        }),
+      });
+      // Recarrega para refletir o novo update
+      await loadAll();
+    } catch (e: any) {
+      setError(e?.message ?? 'Falha ao iniciar sincronização do projeto');
+    }
+  }
 
   return (
-    <Content>
-      <Box display="flex" alignItems="center" justifyContent="space-between" mb={1}>
-        <Box>
-          <Typography variant="h5" component="div">
-            AAP — {entity.metadata?.name}
-          </Typography>
-          <Typography variant="body2" color="text.secondary">
-            {project ? `Projeto #${project.id}: ${project.name}` : 'Projeto não encontrado no AAP'}
-          </Typography>
+    <Page themeId="tool">
+      <Header title="AAP" subtitle={projectName || 'Projeto'} />
+      <Content>
+        {/* Barra de abas + refresh geral */}
+        <Box display="flex" alignItems="center" justifyContent="space-between">
+          <Tabs
+            value={tab}
+            onChange={(_e, v) => setTab(v)}
+            aria-label="Abas do AAP do componente"
+          >
+            <Tab id="aap-tab-0" label="Overview" />
+            <Tab id="aap-tab-1" label="Jobs" />
+            <Tab id="aap-tab-2" label="Job Templates" />
+          </Tabs>
+
+          <Tooltip title="Recarregar dados">
+            <span>
+              <IconButton onClick={() => loadAll()} disabled={loading}>
+                <RefreshIcon />
+              </IconButton>
+            </span>
+          </Tooltip>
         </Box>
-        <Tooltip title="Atualizar">
-          <IconButton onClick={() => load()}>
-            <RefreshIcon />
-          </IconButton>
-        </Tooltip>
-      </Box>
 
-      <Box sx={{ borderBottom: 1, borderColor: 'divider', mb: 1 }}>
-        <Tabs value={tab} onChange={(_e, v) => setTab(v)} aria-label="aap subtabs">
-          <Tab label="Overview" />
-          <Tab label="Jobs" />
-          <Tab label="Job Templates" />
-        </Tabs>
-      </Box>
+        {loading ? (
+          <Progress />
+        ) : error ? (
+          <Alert severity="error">{error}</Alert>
+        ) : (
+          <>
+            {/* ============ OVERVIEW ============ */}
+            <TabPanel value={tab} index={0}>
+              <Grid container spacing={3}>
+                {/* Cards de resumo */}
+                <Grid item xs={12} md={4}>
+                  <Paper style={{ padding: 16 }}>
+                    <Typography variant="h6">Job Templates</Typography>
+                    <Typography variant="h3" style={{ marginTop: 12 }}>
+                      {templates?.length ?? 0}
+                    </Typography>
+                  </Paper>
+                </Grid>
+                <Grid item xs={12} md={4}>
+                  <Paper style={{ padding: 16 }}>
+                    <Typography variant="h6">Jobs (Successful)</Typography>
+                    <Typography variant="h3" style={{ marginTop: 12 }}>
+                      {successfulCount}
+                    </Typography>
+                  </Paper>
+                </Grid>
+                <Grid item xs={12} md={4}>
+                  <Paper style={{ padding: 16 }}>
+                    <Typography variant="h6">Jobs (Failed/Error/Cancel)</Typography>
+                    <Typography variant="h3" style={{ marginTop: 12 }}>
+                      {failedCount}
+                    </Typography>
+                  </Paper>
+                </Grid>
 
-      {loading && <Progress />}
+                {/* Projeto */}
+                <Grid item xs={12} md={7}>
+                  <Paper style={{ padding: 16 }}>
+                    <Typography variant="h6">Projeto</Typography>
+                    <Divider style={{ margin: '8px 0 16px' }} />
+                    <Grid container spacing={1}>
+                      <Grid item xs={5}><Typography color="textSecondary">ID</Typography></Grid>
+                      <Grid item xs={7}><Typography>{project?.id ?? '-'}</Typography></Grid>
 
-      {!loading && error && (
-        <Alert severity="error" sx={{ mb: 2 }}>
-          {error}
-        </Alert>
-      )}
+                      <Grid item xs={5}><Typography color="textSecondary">Nome</Typography></Grid>
+                      <Grid item xs={7}><Typography>{project?.name ?? projectName ?? '-'}</Typography></Grid>
 
-      {!loading && !error && (
-        <>
-          {/* Overview */}
-          {tab === 0 && (
-            <Grid container spacing={2}>
-              <Grid item xs={12} md={4}>
-                <InfoCard title="Job Templates">
-                  <Typography variant="h4">{jts.length}</Typography>
-                </InfoCard>
+                      <Grid item xs={5}><Typography color="textSecondary">SCM Type</Typography></Grid>
+                      <Grid item xs={7}><Typography>{project?.scm_type ?? '-'}</Typography></Grid>
+
+                      <Grid item xs={5}><Typography color="textSecondary">Branch</Typography></Grid>
+                      <Grid item xs={7}><Typography>{project?.scm_branch ?? '-'}</Typography></Grid>
+
+                      <Grid item xs={5}><Typography color="textSecondary">Criado</Typography></Grid>
+                      <Grid item xs={7}><Typography>{formatDate(project?.created)}</Typography></Grid>
+
+                      <Grid item xs={5}><Typography color="textSecondary">Modificado</Typography></Grid>
+                      <Grid item xs={7}><Typography>{formatDate(project?.modified)}</Typography></Grid>
+
+                      <Grid item xs={5}><Typography color="textSecondary">SCM URL</Typography></Grid>
+                      <Grid item xs={7}>
+                        {project?.scm_url ? (
+                          <Button
+                            size="small"
+                            color="primary"
+                            endIcon={<OpenInNewIcon />}
+                            href={project.scm_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {project.scm_url}
+                          </Button>
+                        ) : (
+                          <Typography>-</Typography>
+                        )}
+                      </Grid>
+                    </Grid>
+                  </Paper>
+                </Grid>
+
+                {/* SCM / Update */}
+                <Grid item xs={12} md={5}>
+                  <Paper style={{ padding: 16 }}>
+                    <Box display="flex" alignItems="center" justifyContent="space-between">
+                      <Typography variant="h6">SCM / Update</Typography>
+                      <Tooltip title="Sincronizar projeto agora">
+                        <span>
+                          <Button
+                            startIcon={<SyncIcon />}
+                            variant="outlined"
+                            color="primary"
+                            onClick={handleSyncProject}
+                            disabled={!projectId}
+                          >
+                            Sync
+                          </Button>
+                        </span>
+                      </Tooltip>
+                    </Box>
+                    <Divider style={{ margin: '8px 0 16px' }} />
+                    <Grid container spacing={1}>
+                      <Grid item xs={6}>
+                        <Typography color="textSecondary">Último status</Typography>
+                        <Typography>{lastUpdate?.status ?? '-'}</Typography>
+                      </Grid>
+                      <Grid item xs={6}>
+                        <Typography color="textSecondary">Finalizado</Typography>
+                        <Typography>{formatDate(lastUpdate?.finished)}</Typography>
+                      </Grid>
+                      <Grid item xs={12}>
+                        <Typography color="textSecondary">Revisão (commit)</Typography>
+                        <Typography style={{ wordBreak: 'break-all' }}>
+                          {lastUpdate?.scm_revision ?? '-'}
+                        </Typography>
+                      </Grid>
+                    </Grid>
+                  </Paper>
+                </Grid>
+
+                {/* Playbooks */}
+                <Grid item xs={12}>
+                  <Paper style={{ padding: 16 }}>
+                    <Typography variant="h6">Playbooks</Typography>
+                    <Divider style={{ margin: '8px 0 16px' }} />
+                    {playbooks.length ? (
+                      <Box display="flex" flexWrap="wrap" gridGap={8}>
+                        {playbooks.map(pb => (
+                          <Chip key={pb} label={pb} />
+                        ))}
+                      </Box>
+                    ) : (
+                      <Typography color="textSecondary">Nenhum playbook encontrado.</Typography>
+                    )}
+                  </Paper>
+                </Grid>
               </Grid>
-              <Grid item xs={12} md={4}>
-                <InfoCard title="Jobs (Successful)">
-                  <Typography variant="h4">{jobsSuccessful}</Typography>
-                </InfoCard>
-              </Grid>
-              <Grid item xs={12} md={4}>
-                <InfoCard title="Jobs (Failed/Error/Cancel)">
-                  <Typography variant="h4">{jobsFailed}</Typography>
-                </InfoCard>
-              </Grid>
+            </TabPanel>
 
-              <Grid item xs={12}>
-                <InfoCard title={`Últimos Jobs${lastRun ? ` — última execução: ${fmtDate(lastRun)}` : ''}`}>
-                  <Table
-                    options={{ paging: true, pageSize: 5 }}
-                    columns={jobsColumns as any}
-                    data={jobs}
-                    onRowClick={(_e, row) => {
-                      setDrawer({ type: 'job', data: row });
-                    }}
-                  />
-                </InfoCard>
-              </Grid>
-            </Grid>
-          )}
-
-          {/* Jobs */}
-          {tab === 1 && (
-            <InfoCard title="Jobs">
+            {/* ============ JOBS ============ */}
+            <TabPanel value={tab} index={1}>
+              <Box display="flex" alignItems="center" justifyContent="flex-end" mb={1}>
+                <Tooltip title="Recarregar lista de Jobs">
+                  <span>
+                    <IconButton onClick={() => loadAll()}><RefreshIcon /></IconButton>
+                  </span>
+                </Tooltip>
+              </Box>
               <Table
-                options={{ paging: true, pageSize: 10 }}
-                columns={jobsColumns as any}
+                options={{ paging: true, pageSize: 8 }}
+                columns={[
+                  { title: 'ID', field: 'id' },
+                  { title: 'Nome', field: 'name' },
+                  {
+                    title: 'Status',
+                    field: 'status',
+                    render: (row: any) => {
+                      const s = (row.status ?? '').toLowerCase();
+                      const color =
+                        s === 'successful' ? 'green'
+                        : s === 'failed' || s === 'error' ? 'crimson'
+                        : s === 'canceled' ? '#888'
+                        : undefined;
+                      return (
+                        <Chip size="small" label={row.status ?? '-'} style={color ? { background: color, color: 'white' } : {}} />
+                      );
+                    },
+                  },
+                  { title: 'Início', field: 'started', render: (r: any) => formatDate(r.started) },
+                  { title: 'Fim', field: 'finished', render: (r: any) => formatDate(r.finished) },
+                  { title: 'Duração', field: 'elapsed', render: (r: any) => formatSeconds(r.elapsed) },
+                  {
+                    title: 'Inventário',
+                    field: 'inventory',
+                    render: (r: any) => r?.summary_fields?.inventory?.name ?? r?.inventory ?? '-',
+                  },
+                  {
+                    title: 'Template',
+                    field: 'template',
+                    render: (r: any) => r?.summary_fields?.job_template?.name ?? '-',
+                  },
+                ]}
                 data={jobs}
-                onRowClick={(_e, row) => setDrawer({ type: 'job', data: row })}
               />
-            </InfoCard>
-          )}
+            </TabPanel>
 
-          {/* Job Templates */}
-          {tab === 2 && (
-            <InfoCard title="Job Templates">
+            {/* ============ JOB TEMPLATES ============ */}
+            <TabPanel value={tab} index={2}>
+              <Box display="flex" alignItems="center" justifyContent="flex-end" mb={1}>
+                <Tooltip title="Recarregar lista de Templates">
+                  <span>
+                    <IconButton onClick={() => loadAll()}><RefreshIcon /></IconButton>
+                  </span>
+                </Tooltip>
+              </Box>
               <Table
-                options={{ paging: true, pageSize: 10 }}
-                columns={jtsColumns as any}
-                data={jts}
-                onRowClick={(_e, row) => setDrawer({ type: 'jt', data: row })}
+                options={{ paging: true, pageSize: 8 }}
+                columns={[
+                  { title: 'ID', field: 'id' },
+                  { title: 'Nome', field: 'name' },
+                  { title: 'Playbook', field: 'playbook' },
+                  {
+                    title: 'Inventário',
+                    field: 'inventory',
+                    render: (r: any) => r?.summary_fields?.inventory?.name ?? r?.inventory ?? '-',
+                  },
+                  {
+                    title: 'EE',
+                    field: 'ee',
+                    render: (r: any) => r?.summary_fields?.execution_environment?.name ?? '-',
+                  },
+                ]}
+                data={templates}
               />
-            </InfoCard>
-          )}
-        </>
-      )}
-
-      {/* Drawer lateral */}
-      <Drawer
-        anchor="right"
-        open={!!drawer.type}
-        onClose={() => setDrawer({ type: null })}
-        PaperProps={{ sx: { width: 440 } }}
-      >
-        <Box sx={{ p: 2, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <Typography variant="subtitle1">Detalhes</Typography>
-          <IconButton onClick={() => setDrawer({ type: null })} size="small">
-            <OpenInNewIcon sx={{ opacity: 0 }} />
-          </IconButton>
-        </Box>
-        <Divider />
-        {drawer.type === 'job' && drawer.data && (
-          <JobDetails
-            job={drawer.data as AapJob}
-            invName={
-              (drawer.data as AapJob).summary_fields?.inventory?.name ||
-              ((drawer.data as AapJob).inventory != null
-                ? invById.get((drawer.data as AapJob).inventory as number)
-                : undefined)
-            }
-            jtName={
-              (drawer.data as AapJob).summary_fields?.job_template?.name ||
-              ((drawer.data as AapJob).job_template != null
-                ? jtById.get((drawer.data as AapJob).job_template as number)
-                : undefined)
-            }
-          />
+            </TabPanel>
+          </>
         )}
-        {drawer.type === 'jt' && drawer.data && (
-          <JTDetails
-            jt={drawer.data as AapJobTemplate}
-            invName={
-              (drawer.data as AapJobTemplate).summary_fields?.inventory?.name ||
-              ((drawer.data as AapJobTemplate).inventory != null
-                ? invById.get((drawer.data as AapJobTemplate).inventory as number)
-                : undefined)
-            }
-            projName={project?.name}
-          />
-        )}
-      </Drawer>
-
-      <Snackbar
-        open={snack.open}
-        autoHideDuration={3500}
-        onClose={closeSnack}
-        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
-      >
-        <Alert severity={snack.type} onClose={closeSnack} variant="filled">
-          {snack.msg}
-        </Alert>
-      </Snackbar>
-    </Content>
+      </Content>
+    </Page>
   );
-}
-
-export default EntityAapContent;
+};
