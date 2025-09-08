@@ -1,3 +1,4 @@
+import React from 'react';
 import { Button, Grid } from '@material-ui/core';
 import {
   EntityApiDefinitionCard,
@@ -48,7 +49,6 @@ import {
   RELATION_HAS_PART,
   RELATION_PART_OF,
   RELATION_PROVIDES_API,
-  Entity, // <- tipo da entidade para o predicado
 } from '@backstage/catalog-model';
 
 import { TechDocsAddons } from '@backstage/plugin-techdocs-react';
@@ -59,8 +59,10 @@ import {
   isKubernetesAvailable,
 } from '@backstage/plugin-kubernetes';
 
-// >>> A aba do plugin AAP
+// >>> Aba AAP dentro do componente
 import { EntityAapContent } from '@internal/plugin-aap';
+
+// -------------------- TechDocs --------------------
 
 const techdocsContent = (
   <EntityTechdocsContent>
@@ -70,27 +72,23 @@ const techdocsContent = (
   </EntityTechdocsContent>
 );
 
+// -------------------- CI/CD placeholder --------------------
+// ⚠️ Corrigido: usar missing="data" (valores válidos: data, content, plugin, authorization)
+
 const cicdContent = (
-  // This is an example of how you can implement your company's logic in entity page.
-  // You can for example enforce that all components of type 'service' should use GitHubActions
   <EntitySwitch>
-    {/*
-      Here you can add support for different CI/CD services, for example
-      using @backstage-community/plugin-github-actions as follows:
-      <EntitySwitch.Case if={isGithubActionsAvailable}>
-        <EntityGithubActionsContent />
-      </EntitySwitch.Case>
-     */}
     <EntitySwitch.Case>
       <EmptyState
         title="No CI/CD available for this entity"
-        missing="info"
-        description="You need to add an annotation to your component if you want to enable CI/CD for it. You can read more about annotations in Backstage by clicking the button below."
+        missing="data"
+        description="Adicione as anotações de CI/CD ao seu componente para habilitar esta aba. Saiba mais clicando no botão abaixo."
         action={
           <Button
             variant="contained"
             color="primary"
             href="https://backstage.io/docs/features/software-catalog/well-known-annotations"
+            target="_blank"
+            rel="noreferrer"
           >
             Read more
           </Button>
@@ -100,15 +98,7 @@ const cicdContent = (
   </EntitySwitch>
 );
 
-// Predicado para exibir a aba AAP
-// Mostramos se: spec.system === 'aap' OU anotação aap.redhat.com/project presente.
-// (Dentro do EntityAapContent, o Project do AAP é resolvido por metadata.name, podendo
-//  ser sobrescrito pela anotação `aap.redhat.com/project`.)
-const isAapEntity = (e: Entity) => {
-  const sys = (e as any)?.spec?.system;
-  const ann = e?.metadata?.annotations ?? {};
-  return sys === 'aap' || Boolean(ann['aap.redhat.com/project']);
-};
+// -------------------- Warnings --------------------
 
 const entityWarningContent = (
   <>
@@ -138,6 +128,8 @@ const entityWarningContent = (
   </>
 );
 
+// -------------------- Overview --------------------
+
 const overviewContent = (
   <Grid container spacing={3} alignItems="stretch">
     {entityWarningContent}
@@ -157,28 +149,17 @@ const overviewContent = (
   </Grid>
 );
 
+// -------------------- Pages por tipo --------------------
+
 const serviceEntityPage = (
   <EntityLayout>
     <EntityLayout.Route path="/" title="Overview">
       {overviewContent}
     </EntityLayout.Route>
 
-    {/* Aba AAP para serviços */}
+    {/* >>> A aba AAP aparece aqui */}
     <EntityLayout.Route path="/aap" title="AAP">
-      <EntitySwitch>
-        <EntitySwitch.Case if={isAapEntity}>
-          <EntityAapContent />
-        </EntitySwitch.Case>
-        <EntitySwitch.Case>
-          <EmptyState
-            title="AAP não configurado"
-            description={
-              'Defina `spec.system: aap` ou a anotação `aap.redhat.com/project` ' +
-              'para habilitar esta aba.'
-            }
-          />
-        </EntitySwitch.Case>
-      </EntitySwitch>
+      <EntityAapContent />
     </EntityLayout.Route>
 
     <EntityLayout.Route path="/ci-cd" title="CI/CD">
@@ -227,22 +208,9 @@ const websiteEntityPage = (
       {overviewContent}
     </EntityLayout.Route>
 
-    {/* Aba AAP também disponível em websites, se aplicável */}
+    {/* >>> A aba AAP também pode ser útil em website */}
     <EntityLayout.Route path="/aap" title="AAP">
-      <EntitySwitch>
-        <EntitySwitch.Case if={isAapEntity}>
-          <EntityAapContent />
-        </EntitySwitch.Case>
-        <EntitySwitch.Case>
-          <EmptyState
-            title="AAP não configurado"
-            description={
-              'Defina `spec.system: aap` ou a anotação `aap.redhat.com/project` ' +
-              'para habilitar esta aba.'
-            }
-          />
-        </EntitySwitch.Case>
-      </EntitySwitch>
+      <EntityAapContent />
     </EntityLayout.Route>
 
     <EntityLayout.Route path="/ci-cd" title="CI/CD">
@@ -275,10 +243,7 @@ const websiteEntityPage = (
 );
 
 /**
- * NOTE: This page is designed to work on small screens such as mobile devices.
- * This is based on Material UI Grid. If breakpoints are used, each grid item must set the `xs` prop to a column size or to `true`,
- * since this does not default. If no breakpoints are used, the items will equitably share the available space.
- * https://material-ui.com/components/grid/#basic-grid.
+ * NOTE: Página default também expõe a aba AAP.
  */
 
 const defaultEntityPage = (
@@ -287,22 +252,9 @@ const defaultEntityPage = (
       {overviewContent}
     </EntityLayout.Route>
 
-    {/* Mantemos a aba AAP também no default */}
+    {/* Aba AAP disponível também no default */}
     <EntityLayout.Route path="/aap" title="AAP">
-      <EntitySwitch>
-        <EntitySwitch.Case if={isAapEntity}>
-          <EntityAapContent />
-        </EntitySwitch.Case>
-        <EntitySwitch.Case>
-          <EmptyState
-            title="AAP não configurado"
-            description={
-              'Defina `spec.system: aap` ou a anotação `aap.redhat.com/project` ' +
-              'para habilitar esta aba.'
-            }
-          />
-        </EntitySwitch.Case>
-      </EntitySwitch>
+      <EntityAapContent />
     </EntityLayout.Route>
 
     <EntityLayout.Route path="/docs" title="Docs">
@@ -310,6 +262,8 @@ const defaultEntityPage = (
     </EntityLayout.Route>
   </EntityLayout>
 );
+
+// -------------------- Os demais tipos --------------------
 
 const componentPage = (
   <EntitySwitch>

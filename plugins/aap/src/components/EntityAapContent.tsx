@@ -1,251 +1,522 @@
 // plugins/aap/src/components/EntityAapContent.tsx
 import React from 'react';
-import { useApi, discoveryApiRef } from '@backstage/core-plugin-api';
+import { useEntity } from '@backstage/plugin-catalog-react';
+import { discoveryApiRef, useApi } from '@backstage/core-plugin-api';
 import {
   Content,
   InfoCard,
   Progress,
   Table,
 } from '@backstage/core-components';
-import { Grid, Box, IconButton, Tooltip, Alert, Typography } from '@mui/material';
-import RefreshIcon from '@mui/icons-material/Refresh';
-import { useEntity } from '@backstage/plugin-catalog-react';
 
-type Summary = {
-  project?: any;
-  templates?: any[];
-  jobs?: any[];
-  inventories?: any[];
+import {
+  Box,
+  Tabs,
+  Tab,
+  Grid,
+  IconButton,
+  Tooltip,
+  Drawer,
+  Typography,
+  Divider,
+  Chip,
+  Stack,
+  Snackbar,
+} from '@mui/material';
+import Alert from '@mui/material/Alert';
+
+import RefreshIcon from '@mui/icons-material/Refresh';
+import OpenInNewIcon from '@mui/icons-material/OpenInNew';
+
+// ----------------------- Utils -----------------------
+
+function fmtDate(input?: string | null): string {
+  if (!input) return '-';
+  const d = new Date(input);
+  if (Number.isNaN(d.getTime())) return '-';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${dd}/${mm} ${hh}:${mi}`;
+}
+
+function durationSec(started?: string | null, finished?: string | null): string {
+  if (!started || !finished) return '-';
+  const t1 = new Date(started).getTime();
+  const t2 = new Date(finished).getTime();
+  if (Number.isNaN(t1) || Number.isNaN(t2) || t2 < t1) return '-';
+  const s = Math.round((t2 - t1) / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m < 60) return `${m}m${r ? ` ${r}s` : ''}`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return `${h}h${rm ? ` ${rm}m` : ''}`;
+}
+
+function statusChip(status?: string) {
+  const s = (status || '').toLowerCase();
+  const color:
+    | 'default'
+    | 'primary'
+    | 'success'
+    | 'error'
+    | 'warning'
+    | 'info' = s === 'successful'
+    ? 'success'
+    : s === 'failed' || s === 'error' || s === 'canceled'
+    ? 'error'
+    : s === 'running' || s === 'pending' || s === 'waiting'
+    ? 'info'
+    : 'default';
+  return <Chip size="small" label={status ?? '-'} color={color} />;
+}
+
+async function fetchJson(url: string, init?: RequestInit) {
+  const r = await fetch(url, {
+    cache: 'no-store',
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  const ct = r.headers.get('content-type') || '';
+  const body = ct.includes('json') ? await r.json().catch(() => ({})) : await r.text();
+  if (!r.ok) {
+    const msg = typeof body === 'string' ? body : JSON.stringify(body);
+    throw new Error(`HTTP ${r.status} - ${msg}`);
+  }
+  return body;
+}
+
+// ----------------------- Types (parciais) -----------------------
+
+type AapList<T> = { count?: number; results?: T[] };
+type AapProject = { id: number; name: string };
+type AapInventory = { id: number; name: string; organization?: number | { id: number; name: string } };
+type AapJobTemplate = {
+  id: number;
+  name: string;
+  playbook?: string;
+  inventory?: number | null;
+  project?: number | null;
+  summary_fields?: {
+    inventory?: { id: number; name: string } | null;
+    project?: { id: number; name: string } | null;
+  };
+};
+type AapJob = {
+  id: number;
+  name: string;
+  status?: string;
+  started?: string | null;
+  finished?: string | null;
+  elapsed?: number;
+  inventory?: number | null;
+  job_template?: number | null;
+  playbook?: string | null;
+  summary_fields?: {
+    inventory?: { id: number; name: string } | null;
+    job_template?: { id: number; name: string } | null;
+  };
 };
 
-async function fetchJsonOk(input: RequestInfo, init?: RequestInit) {
-  const r = await fetch(input, init);
-  const text = await r.text();
-  let data: any = undefined;
-  try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    data = { text };
-  }
-  if (!r.ok) {
-    const msg = (data && (data.error || data.detail || data.message)) || `HTTP ${r.status}`;
-    const err: any = new Error(msg);
-    err.status = r.status;
-    err.body = data;
-    throw err;
-  }
-  return data;
+// ----------------------- Drawer Details -----------------------
+
+function KV({ label, value }: { label: string; value?: React.ReactNode }) {
+  return (
+    <Box display="flex" justifyContent="space-between" py={0.5}>
+      <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+        {label}
+      </Typography>
+      <Typography variant="body2" sx={{ ml: 2, textAlign: 'right' }}>
+        {value ?? '-'}
+      </Typography>
+    </Box>
+  );
 }
 
-// tenta /entity/summary e faz fallback para /project-summary
-async function loadSummary(baseUrl: string, projectName: string): Promise<Summary> {
-  const q = encodeURIComponent(projectName);
-  try {
-    return await fetchJsonOk(`${baseUrl}/entity/summary?project=${q}`);
-  } catch (e: any) {
-    if (e?.status === 404) {
-      return await fetchJsonOk(`${baseUrl}/project-summary?project=${q}`);
-    }
-    throw e;
-  }
+function JobDetails({
+  job,
+  invName,
+  jtName,
+}: {
+  job: AapJob;
+  invName?: string;
+  jtName?: string;
+}) {
+  return (
+    <Box sx={{ width: 420, p: 2 }}>
+      <Typography variant="h6" gutterBottom>
+        Job #{job.id}
+      </Typography>
+      <Divider sx={{ mb: 2 }} />
+      <Stack spacing={1}>
+        <KV label="Nome" value={job.name} />
+        <KV label="Status" value={statusChip(job.status)} />
+        <KV label="Iniciado" value={fmtDate(job.started)} />
+        <KV label="Finalizado" value={fmtDate(job.finished)} />
+        <KV label="Duração" value={durationSec(job.started, job.finished)} />
+        <KV label="Playbook" value={job.playbook || '-'} />
+        <KV label="Template" value={jtName || job.summary_fields?.job_template?.name || job.job_template || '-'} />
+        <KV label="Inventário" value={invName || job.summary_fields?.inventory?.name || job.inventory || '-'} />
+      </Stack>
+    </Box>
+  );
 }
 
-function fmtDate(d?: string | null) {
-  if (!d) return '';
-  try {
-    const dt = new Date(d);
-    // formato curto, local
-    return `${dt.toLocaleDateString()} ${dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-  } catch {
-    return String(d);
-  }
+function JTDetails({
+  jt,
+  invName,
+  projName,
+}: {
+  jt: AapJobTemplate;
+  invName?: string;
+  projName?: string;
+}) {
+  return (
+    <Box sx={{ width: 420, p: 2 }}>
+      <Typography variant="h6" gutterBottom>
+        Job Template #{jt.id}
+      </Typography>
+      <Divider sx={{ mb: 2 }} />
+      <Stack spacing={1}>
+        <KV label="Nome" value={jt.name} />
+        <KV label="Playbook" value={jt.playbook || '-'} />
+        <KV
+          label="Projeto"
+          value={projName || jt.summary_fields?.project?.name || jt.project || '-'}
+        />
+        <KV
+          label="Inventário"
+          value={invName || jt.summary_fields?.inventory?.name || jt.inventory || '-'}
+        />
+      </Stack>
+    </Box>
+  );
 }
 
-export const EntityAapContent = () => {
-  const discoveryApi = useApi(discoveryApiRef);
+// ----------------------- Main Component -----------------------
+
+export function EntityAapContent() {
   const { entity } = useEntity();
-  const projectName = String(entity?.metadata?.name ?? '').trim();
+  const discovery = useApi(discoveryApiRef);
+
+  const [tab, setTab] = React.useState(0);
 
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
-  const [summary, setSummary] = React.useState<Summary>({});
 
-  const base = React.useRef<string>('');
+  const [project, setProject] = React.useState<AapProject | null>(null);
+  const [jobs, setJobs] = React.useState<AapJob[]>([]);
+  const [jts, setJts] = React.useState<AapJobTemplate[]>([]);
+  const [inventories, setInventories] = React.useState<AapInventory[]>([]);
 
-  const doLoad = React.useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const invById = React.useMemo(() => {
+    const m = new Map<number, string>();
+    inventories.forEach(i => m.set(i.id, i.name));
+    return m;
+  }, [inventories]);
+
+  const jtById = React.useMemo(() => {
+    const m = new Map<number, string>();
+    jts.forEach(t => m.set(t.id, t.name));
+    return m;
+  }, [jts]);
+
+  const [drawer, setDrawer] = React.useState<{
+    type: 'job' | 'jt' | null;
+    data?: any;
+  }>({ type: null });
+
+  const [snack, setSnack] = React.useState<{ open: boolean; msg: string; type: 'success' | 'error' }>({
+    open: false,
+    msg: '',
+    type: 'success',
+  });
+  const closeSnack = () => setSnack(s => ({ ...s, open: false }));
+
+  const load = React.useCallback(async () => {
     try {
-      base.current = await discoveryApi.getBaseUrl('aap'); // /api/aap
-      const data = await loadSummary(base.current, projectName);
-      // normaliza arrays
-      setSummary({
-        project: data?.project ?? {},
-        templates: Array.isArray(data?.templates) ? data.templates : [],
-        jobs: Array.isArray(data?.jobs) ? data.jobs : [],
-        inventories: Array.isArray(data?.inventories) ? data.inventories : [],
+      setLoading(true);
+      setError(null);
+
+      const base = await discovery.getBaseUrl('aap');
+      const name = entity.metadata?.name || '';
+
+      // 1) Descobrir projeto pelo nome da entidade (sem _ts)
+      const sp = new URLSearchParams({
+        name__exact: name,
+        page_size: '2',
       });
+      let projResp: AapList<AapProject> = await fetchJson(`${base}/resource/projects?${sp.toString()}`);
+      if (!projResp?.results?.length) {
+        // fallback para name=
+        const sp2 = new URLSearchParams({
+          name,
+          page_size: '2',
+        });
+        projResp = await fetchJson(`${base}/resource/projects?${sp2.toString()}`);
+      }
+      const proj = projResp?.results?.[0] || null;
+      setProject(proj);
+
+      // 2) Em paralelo: job templates (do projeto), jobs (do projeto), inventories
+      const [jtResp, jobsResp, invResp] = await Promise.all([
+        proj
+          ? fetchJson(
+              `${base}/resource/job_templates?${new URLSearchParams({
+                project: String(proj.id),
+                page_size: '50',
+              }).toString()}`,
+            )
+          : Promise.resolve({ results: [] }),
+        proj
+          ? fetchJson(
+              `${base}/resource/jobs?${new URLSearchParams({
+                project: String(proj.id),
+                page_size: '50',
+                order_by: '-finished',
+              }).toString()}`,
+            )
+          : Promise.resolve({ results: [] }),
+        fetchJson(
+          `${base}/resource/inventories?${new URLSearchParams({
+            page_size: '200',
+          }).toString()}`,
+        ),
+      ]);
+
+      setJts(Array.isArray(jtResp?.results) ? jtResp.results : []);
+      setJobs(Array.isArray(jobsResp?.results) ? jobsResp.results : []);
+      setInventories(Array.isArray(invResp?.results) ? invResp.results : []);
     } catch (e: any) {
-      setError(e?.message ?? 'Falha ao buscar resumo do projeto');
+      setError(e?.message ?? 'Falha ao carregar dados do AAP');
     } finally {
       setLoading(false);
     }
-  }, [discoveryApi, projectName]);
+  }, [discovery, entity.metadata?.name]);
 
   React.useEffect(() => {
-    if (projectName) doLoad();
-  }, [projectName, doLoad]);
+    load();
+  }, [load]);
 
-  const invById = React.useMemo(() => {
-    const map = new Map<number | string, any>();
-    (summary.inventories ?? []).forEach(inv => {
-      if (inv && (inv.id !== undefined)) map.set(inv.id, inv);
-    });
-    return map;
-  }, [summary.inventories]);
+  // ----------------------- Overview cards -----------------------
 
-  const templatesRows = React.useMemo(() => {
-    return (summary.templates ?? []).map(t => ({
-      id: t.id,
-      name: t.name,
-      playbook: t.playbook || t.job_type || '',
-      inventoryName: invById.get(t.inventory)?.name ?? t.inventory ?? '',
-      last_job_status: t.summary_fields?.recent_jobs?.[0]?.status ?? t.last_job_status ?? '',
-      last_job_finished: fmtDate(t.summary_fields?.recent_jobs?.[0]?.finished ?? t.last_job_finished),
-      raw: t,
-    }));
-  }, [summary.templates, invById]);
+  const jobsSuccessful = React.useMemo(
+    () => jobs.filter(j => (j.status || '').toLowerCase() === 'successful').length,
+    [jobs],
+  );
+  const jobsFailed = React.useMemo(
+    () => jobs.filter(j => ['failed', 'error', 'canceled'].includes((j.status || '').toLowerCase())).length,
+    [jobs],
+  );
+  const lastRun = React.useMemo(() => (jobs.length ? (jobs[0].finished || jobs[0].started) : null), [jobs]);
 
-  const jobsRows = React.useMemo(() => {
-    return (summary.jobs ?? []).map(j => ({
-      id: j.id,
-      name: j.name,
-      status: j.status,
-      started: fmtDate(j.started),
-      finished: fmtDate(j.finished),
-      launched_by: j.summary_fields?.created_by?.username ?? j.created_by ?? '',
-      raw: j,
-    }));
-  }, [summary.jobs]);
+  // ----------------------- Tables -----------------------
 
-  const inventoriesRows = React.useMemo(() => {
-    return (summary.inventories ?? []).map(i => ({
-      id: i.id,
-      name: i.name,
-      organization: i.summary_fields?.organization?.name ?? i.organization ?? '',
-      hosts: i.total_hosts ?? i.hosts?.length ?? '',
-      description: i.description ?? '',
-      raw: i,
-    }));
-  }, [summary.inventories]);
+  const jobsColumns = [
+    { title: 'ID', field: 'id', width: '6%' },
+    { title: 'Nome', field: 'name' },
+    {
+      title: 'Status',
+      field: 'status',
+      render: (r: AapJob) => statusChip(r.status),
+      width: '10%',
+    },
+    { title: 'Início', field: 'started', render: (r: AapJob) => fmtDate(r.started), width: '12%' },
+    { title: 'Fim', field: 'finished', render: (r: AapJob) => fmtDate(r.finished), width: '12%' },
+    {
+      title: 'Duração',
+      field: 'elapsed',
+      render: (r: AapJob) => durationSec(r.started, r.finished),
+      width: '10%',
+    },
+    {
+      title: 'Inventário',
+      field: 'inventory',
+      render: (r: AapJob) => r.summary_fields?.inventory?.name || (r.inventory != null ? invById.get(r.inventory) : '-') || '-',
+    },
+    {
+      title: 'Template',
+      field: 'job_template',
+      render: (r: AapJob) => r.summary_fields?.job_template?.name || (r.job_template != null ? jtById.get(r.job_template) : '-') || '-',
+    },
+  ];
 
-  const onRefresh = () => doLoad();
+  const jtsColumns = [
+    { title: 'ID', field: 'id', width: '8%' },
+    { title: 'Nome', field: 'name' },
+    { title: 'Playbook', field: 'playbook', width: '20%' },
+    {
+      title: 'Inventário',
+      field: 'inventory',
+      render: (r: AapJobTemplate) =>
+        r.summary_fields?.inventory?.name ||
+        (r.inventory != null ? invById.get(r.inventory) : '-') ||
+        '-',
+      width: '20%',
+    },
+  ];
+
+  // ----------------------- Render -----------------------
 
   return (
     <Content>
-      <Box display="flex" alignItems="center" justifyContent="space-between" mb={2}>
+      <Box display="flex" alignItems="center" justifyContent="space-between" mb={1}>
         <Box>
-          <Typography variant="h5">AAP • Projeto: <strong>{projectName || '-'}</strong></Typography>
-          {summary?.project?.scm_url && (
-            <Typography variant="body2" color="textSecondary">
-              SCM: {summary.project.scm_url} {summary.project.scm_branch ? `• branch ${summary.project.scm_branch}` : ''}
-            </Typography>
-          )}
+          <Typography variant="h5" component="div">
+            AAP — {entity.metadata?.name}
+          </Typography>
+          <Typography variant="body2" color="text.secondary">
+            {project ? `Projeto #${project.id}: ${project.name}` : 'Projeto não encontrado no AAP'}
+          </Typography>
         </Box>
         <Tooltip title="Atualizar">
-          <IconButton onClick={onRefresh} aria-label="refresh">
+          <IconButton onClick={() => load()}>
             <RefreshIcon />
           </IconButton>
         </Tooltip>
       </Box>
 
-      {loading ? (
-        <Progress />
-      ) : error ? (
-        <Alert severity="error">{error}</Alert>
-      ) : (
-        <Grid container spacing={3}>
-          <Grid item xs={12}>
-            <InfoCard title="Projeto">
-              <Grid container spacing={1}>
-                <Grid item xs={12} md={4}>
-                  <Typography variant="subtitle2">Nome</Typography>
-                  <Typography>{summary.project?.name ?? '-'}</Typography>
-                </Grid>
-                <Grid item xs={12} md={4}>
-                  <Typography variant="subtitle2">Descrição</Typography>
-                  <Typography>{summary.project?.description ?? '-'}</Typography>
-                </Grid>
-                <Grid item xs={12} md={4}>
-                  <Typography variant="subtitle2">Última atualização</Typography>
-                  <Typography>{fmtDate(summary.project?.modified ?? summary.project?.last_job_finished)}</Typography>
-                </Grid>
-                <Grid item xs={12} md={4}>
-                  <Typography variant="subtitle2">SCM</Typography>
-                  <Typography>{summary.project?.scm_type ?? '-'}</Typography>
-                </Grid>
-                <Grid item xs={12} md={4}>
-                  <Typography variant="subtitle2">URL</Typography>
-                  <Typography sx={{ wordBreak: 'break-all' }}>
-                    {summary.project?.scm_url ?? '-'}
-                  </Typography>
-                </Grid>
-                <Grid item xs={12} md={4}>
-                  <Typography variant="subtitle2">Branch</Typography>
-                  <Typography>{summary.project?.scm_branch ?? '-'}</Typography>
-                </Grid>
-              </Grid>
-            </InfoCard>
-          </Grid>
+      <Box sx={{ borderBottom: 1, borderColor: 'divider', mb: 1 }}>
+        <Tabs value={tab} onChange={(_e, v) => setTab(v)} aria-label="aap subtabs">
+          <Tab label="Overview" />
+          <Tab label="Jobs" />
+          <Tab label="Job Templates" />
+        </Tabs>
+      </Box>
 
-          <Grid item xs={12}>
-            <Table
-              title={`Job Templates (${templatesRows.length})`}
-              options={{ paging: true, pageSize: 5 }}
-              columns={[
-                { title: 'ID', field: 'id' },
-                { title: 'Nome', field: 'name' },
-                { title: 'Playbook / Tipo', field: 'playbook' },
-                { title: 'Inventário', field: 'inventoryName' },
-                { title: 'Último status', field: 'last_job_status' },
-                { title: 'Finalizado', field: 'last_job_finished' },
-              ]}
-              data={templatesRows}
-            />
-          </Grid>
+      {loading && <Progress />}
 
-          <Grid item xs={12}>
-            <Table
-              title={`Jobs (${jobsRows.length})`}
-              options={{ paging: true, pageSize: 5 }}
-              columns={[
-                { title: 'ID', field: 'id' },
-                { title: 'Nome', field: 'name' },
-                { title: 'Status', field: 'status' },
-                { title: 'Início', field: 'started' },
-                { title: 'Fim', field: 'finished' },
-                { title: 'Lançado por', field: 'launched_by' },
-              ]}
-              data={jobsRows}
-            />
-          </Grid>
-
-          <Grid item xs={12}>
-            <Table
-              title={`Inventories (${inventoriesRows.length})`}
-              options={{ paging: true, pageSize: 5 }}
-              columns={[
-                { title: 'ID', field: 'id' },
-                { title: 'Nome', field: 'name' },
-                { title: 'Organização', field: 'organization' },
-                { title: 'Hosts', field: 'hosts' },
-                { title: 'Descrição', field: 'description' },
-              ]}
-              data={inventoriesRows}
-            />
-          </Grid>
-        </Grid>
+      {!loading && error && (
+        <Alert severity="error" sx={{ mb: 2 }}>
+          {error}
+        </Alert>
       )}
+
+      {!loading && !error && (
+        <>
+          {/* Overview */}
+          {tab === 0 && (
+            <Grid container spacing={2}>
+              <Grid item xs={12} md={4}>
+                <InfoCard title="Job Templates">
+                  <Typography variant="h4">{jts.length}</Typography>
+                </InfoCard>
+              </Grid>
+              <Grid item xs={12} md={4}>
+                <InfoCard title="Jobs (Successful)">
+                  <Typography variant="h4">{jobsSuccessful}</Typography>
+                </InfoCard>
+              </Grid>
+              <Grid item xs={12} md={4}>
+                <InfoCard title="Jobs (Failed/Error/Cancel)">
+                  <Typography variant="h4">{jobsFailed}</Typography>
+                </InfoCard>
+              </Grid>
+
+              <Grid item xs={12}>
+                <InfoCard title={`Últimos Jobs${lastRun ? ` — última execução: ${fmtDate(lastRun)}` : ''}`}>
+                  <Table
+                    options={{ paging: true, pageSize: 5 }}
+                    columns={jobsColumns as any}
+                    data={jobs}
+                    onRowClick={(_e, row) => {
+                      setDrawer({ type: 'job', data: row });
+                    }}
+                  />
+                </InfoCard>
+              </Grid>
+            </Grid>
+          )}
+
+          {/* Jobs */}
+          {tab === 1 && (
+            <InfoCard title="Jobs">
+              <Table
+                options={{ paging: true, pageSize: 10 }}
+                columns={jobsColumns as any}
+                data={jobs}
+                onRowClick={(_e, row) => setDrawer({ type: 'job', data: row })}
+              />
+            </InfoCard>
+          )}
+
+          {/* Job Templates */}
+          {tab === 2 && (
+            <InfoCard title="Job Templates">
+              <Table
+                options={{ paging: true, pageSize: 10 }}
+                columns={jtsColumns as any}
+                data={jts}
+                onRowClick={(_e, row) => setDrawer({ type: 'jt', data: row })}
+              />
+            </InfoCard>
+          )}
+        </>
+      )}
+
+      {/* Drawer lateral */}
+      <Drawer
+        anchor="right"
+        open={!!drawer.type}
+        onClose={() => setDrawer({ type: null })}
+        PaperProps={{ sx: { width: 440 } }}
+      >
+        <Box sx={{ p: 2, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <Typography variant="subtitle1">Detalhes</Typography>
+          <IconButton onClick={() => setDrawer({ type: null })} size="small">
+            <OpenInNewIcon sx={{ opacity: 0 }} />
+          </IconButton>
+        </Box>
+        <Divider />
+        {drawer.type === 'job' && drawer.data && (
+          <JobDetails
+            job={drawer.data as AapJob}
+            invName={
+              (drawer.data as AapJob).summary_fields?.inventory?.name ||
+              ((drawer.data as AapJob).inventory != null
+                ? invById.get((drawer.data as AapJob).inventory as number)
+                : undefined)
+            }
+            jtName={
+              (drawer.data as AapJob).summary_fields?.job_template?.name ||
+              ((drawer.data as AapJob).job_template != null
+                ? jtById.get((drawer.data as AapJob).job_template as number)
+                : undefined)
+            }
+          />
+        )}
+        {drawer.type === 'jt' && drawer.data && (
+          <JTDetails
+            jt={drawer.data as AapJobTemplate}
+            invName={
+              (drawer.data as AapJobTemplate).summary_fields?.inventory?.name ||
+              ((drawer.data as AapJobTemplate).inventory != null
+                ? invById.get((drawer.data as AapJobTemplate).inventory as number)
+                : undefined)
+            }
+            projName={project?.name}
+          />
+        )}
+      </Drawer>
+
+      <Snackbar
+        open={snack.open}
+        autoHideDuration={3500}
+        onClose={closeSnack}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+      >
+        <Alert severity={snack.type} onClose={closeSnack} variant="filled">
+          {snack.msg}
+        </Alert>
+      </Snackbar>
     </Content>
   );
-};
+}
+
+export default EntityAapContent;

@@ -11,6 +11,7 @@ function normalize(base: string): string {
   return base.endsWith('/') ? base : `${base}/`;
 }
 
+/** Mapa de recursos raiz do AAP Controller */
 const RESOURCES: Record<string, string> = {
   jobs: 'api/v2/jobs/',
   job_templates: 'api/v2/job_templates/',
@@ -33,6 +34,7 @@ const RESOURCES: Record<string, string> = {
   metrics: 'api/v2/metrics/',
 };
 
+/** Sub-recursos (children) por tipo */
 const CHILDREN: Record<string, Record<string, string>> = {
   inventories: {
     hosts: 'api/v2/inventories/{id}/hosts/',
@@ -73,13 +75,47 @@ const CHILDREN: Record<string, Record<string, string>> = {
   },
 };
 
-async function toJson(res: any) {
-  const text = await res.text();
-  try {
-    return JSON.parse(text);
-  } catch {
-    return text;
+/** Campos permitidos para order_by por recurso (sem o sinal '-') */
+const ORDER_BY_WHITELIST: Record<string, string[]> = {
+  jobs: ['id', 'created', 'modified', 'started', 'finished', 'status', 'name', 'elapsed', 'project', 'inventory'],
+  workflow_jobs: ['id', 'created', 'modified', 'started', 'finished', 'status', 'name', 'elapsed'],
+  job_templates: ['id', 'name', 'created', 'modified', 'project', 'inventory'],
+  projects: ['id', 'name', 'created', 'modified'],
+  inventories: ['id', 'name', 'created', 'modified'],
+  hosts: ['id', 'name', 'created', 'modified'],
+};
+
+/** Monta a query string, removendo _ts e validando order_by por recurso */
+function buildSearchParams(resourceName: string, queryObj: Record<string, unknown>): string {
+  const sp = new URLSearchParams();
+
+  for (const [rawK, v] of Object.entries(queryObj)) {
+    const k = String(rawK);
+
+    // 1) ignora chaves "de sistema"/cache buster
+    if (k === '_ts' || k === '_') continue;
+
+    // 2) valida 'order_by'
+    if (k === 'order_by') {
+      if (typeof v !== 'string') continue;
+      const field = v.startsWith('-') ? v.slice(1) : v;
+      const allow = ORDER_BY_WHITELIST[resourceName];
+      if (allow && allow.includes(field)) {
+        sp.set('order_by', v);
+      }
+      // se não estiver na whitelist, simplesmente ignora
+      continue;
+    }
+
+    // 3) adiciona os demais como vieram
+    if (Array.isArray(v)) {
+      v.forEach(x => sp.append(k, String(x)));
+    } else if (v !== undefined && v !== null) {
+      sp.set(k, String(v));
+    }
   }
+
+  return sp.toString();
 }
 
 export async function createRouter({ logger, config }: Deps): Promise<express.Router> {
@@ -94,10 +130,9 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
   const rejectUnauthorized =
     config.getOptionalBoolean('aap.tls.rejectUnauthorized') ?? true;
 
-  const username =
-    config.getOptionalString('aap.username') ?? process.env.AAP_USERNAME ?? '';
-  const password =
-    config.getOptionalString('aap.password') ?? process.env.AAP_PASSWORD ?? '';
+  // Suporte a fallback Basic Auth para /metrics (quando o Bearer não serve)
+  const username = config.getOptionalString('aap.username') ?? process.env.AAP_USERNAME ?? '';
+  const password = config.getOptionalString('aap.password') ?? process.env.AAP_PASSWORD ?? '';
   const basicAuthHeader =
     username && password ? 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64') : undefined;
 
@@ -108,14 +143,16 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
   const httpsAgent = new https.Agent({ rejectUnauthorized });
 
   async function aapFetch(path: string, init?: any) {
-    const url = path.startsWith('http')
-      ? path
-      : `${controllerUrl}${path.replace(/^\/+/, '')}`;
-    const headers = {
-      Authorization: `Bearer ${token}`,
-      ...(init?.headers ?? {}),
-    };
-    return fetch(url, { agent: httpsAgent as any, headers, ...init });
+    const url = path.startsWith('http') ? path : `${controllerUrl}${path.replace(/^\/+/, '')}`;
+    const res = await fetch(url, {
+      agent: httpsAgent,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(init?.headers ?? {}),
+      },
+      ...init,
+    });
+    return res;
   }
 
   // ---------- Debug ----------
@@ -131,19 +168,20 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
 
   router.get('/ping', async (_req, res) => {
     const r = await aapFetch(RESOURCES.ping);
-    res.status(r.status).json(await toJson(r));
+    res.status(r.status).json(await r.json().catch(() => ({})));
   });
 
+  // Atalhos úteis
   router.get('/jobs', async (req, res) => {
-    const page = String(req.query.page ?? '1');
-    const r = await aapFetch(`${RESOURCES.jobs}?page=${encodeURIComponent(page)}`);
-    res.status(r.status).json(await toJson(r));
+    const q = buildSearchParams('jobs', req.query as any);
+    const r = await aapFetch(`${RESOURCES.jobs}${q ? `?${q}` : ''}`);
+    res.status(r.status).json(await r.json().catch(() => ({})));
   });
 
   router.get('/job-templates', async (req, res) => {
-    const page = String(req.query.page ?? '1');
-    const r = await aapFetch(`${RESOURCES.job_templates}?page=${encodeURIComponent(page)}`);
-    res.status(r.status).json(await toJson(r));
+    const q = buildSearchParams('job_templates', req.query as any);
+    const r = await aapFetch(`${RESOURCES.job_templates}${q ? `?${q}` : ''}`);
+    res.status(r.status).json(await r.json().catch(() => ({})));
   });
 
   router.post('/job-templates/:id/launch', async (req, res) => {
@@ -153,12 +191,13 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(req.body ?? {}),
     });
-    res.status(r.status).json(await toJson(r));
+    res.status(r.status).json(await r.json().catch(() => ({})));
   });
 
-  router.get('/inventories', async (_req, res) => {
-    const r = await aapFetch(RESOURCES.inventories);
-    res.status(r.status).json(await toJson(r));
+  router.get('/inventories', async (req, res) => {
+    const q = buildSearchParams('inventories', req.query as any);
+    const r = await aapFetch(`${RESOURCES.inventories}${q ? `?${q}` : ''}`);
+    res.status(r.status).json(await r.json().catch(() => ({})));
   });
 
   // ---------- Explorer genérico ----------
@@ -167,13 +206,9 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
     const basePath = RESOURCES[name];
     if (!basePath) return res.status(400).json({ error: `Unsupported resource: ${name}` });
 
-    const sp = new URLSearchParams();
-    for (const [k, v] of Object.entries(req.query)) {
-      if (Array.isArray(v)) v.forEach(x => sp.append(k, String(x)));
-      else if (v !== undefined) sp.set(k, String(v));
-    }
-    const r = await aapFetch(`${basePath}${sp.toString() ? `?${sp.toString()}` : ''}`);
-    res.status(r.status).json(await toJson(r));
+    const q = buildSearchParams(name, req.query as any);
+    const r = await aapFetch(`${basePath}${q ? `?${q}` : ''}`);
+    res.status(r.status).json(await r.json().catch(() => ({})));
   });
 
   router.get('/resource/:name/:id', async (req, res) => {
@@ -183,7 +218,7 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
     if (!basePath) return res.status(400).json({ error: `Unsupported resource: ${name}` });
 
     const r = await aapFetch(`${basePath}${encodeURIComponent(id)}/`);
-    res.status(r.status).json(await toJson(r));
+    res.status(r.status).json(await r.json().catch(() => ({})));
   });
 
   router.get('/resource/:name/:id/:child', async (req, res) => {
@@ -194,12 +229,10 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
     const tpl = CHILDREN[name]?.[child];
     if (!tpl) return res.status(400).json({ error: `Unsupported child: ${name}/${child}` });
 
-    const sp = new URLSearchParams();
-    for (const [k, v] of Object.entries(req.query)) {
-      if (Array.isArray(v)) v.forEach(x => sp.append(k, String(x)));
-      else if (v !== undefined) sp.set(k, String(v));
-    }
-    let path = tpl.replace('{id}', encodeURIComponent(id)) + (sp.toString() ? `?${sp.toString()}` : '');
+    const q = buildSearchParams(name, req.query as any);
+    let path = tpl.replace('{id}', encodeURIComponent(id)) + (q ? `?${q}` : '');
+
+    // stdout: forçar texto
     if (/\/stdout\/?$/.test(path) && !/[?&]format=/.test(path)) {
       path += (path.includes('?') ? '&' : '?') + 'format=txt';
     }
@@ -216,68 +249,28 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
     res.status(r.status).json(body ?? {});
   });
 
-  // ---------- Aggregator usado pela aba AAP ----------
-  async function handleProjectSummary(req: express.Request, res: express.Response) {
-    try {
-      const projectName = String(req.query.project ?? '').trim();
-      if (!projectName) {
-        return res.status(400).json({ error: 'Missing query param "project"' });
-      }
-
-      // 1) Projeto por nome (exato)
-      const projRes = await aapFetch(`${RESOURCES.projects}?name=${encodeURIComponent(projectName)}`);
-      const projJson: any = await toJson(projRes);
-      if (!projRes.ok || !projJson?.results?.length) {
-        return res.status(404).json({ error: `Project "${projectName}" not found` });
-      }
-      const project = projJson.results[0];
-      const projectId = project.id;
-
-      // 2) Templates do projeto
-      const tmplsRes = await aapFetch(`${RESOURCES.job_templates}?project=${encodeURIComponent(projectId)}&page_size=200`);
-      const tmplsJson: any = await toJson(tmplsRes);
-      const templates = tmplsJson?.results ?? [];
-
-      // 3) Jobs recentes do projeto
-      const jobsRes = await aapFetch(`${RESOURCES.jobs}?project=${encodeURIComponent(projectId)}&order_by=-finished&page_size=20`);
-      const jobsJson: any = await toJson(jobsRes);
-      const jobs = jobsJson?.results ?? [];
-
-      // 4) Inventories referenciados nos templates
-      const invIds = Array.from(new Set(templates.map((t: any) => t.inventory).filter(Boolean)));
-      const inventories: any[] = [];
-      for (const id of invIds) {
-        const invRes = await aapFetch(`${RESOURCES.inventories}${encodeURIComponent(id)}/`);
-        if (invRes.ok) inventories.push(await toJson(invRes));
-      }
-
-      res.json({ project, templates, jobs, inventories });
-    } catch (e: any) {
-      res.status(500).json({ error: 'Failed to build project summary', detail: String(e) });
-    }
-  }
-
-  // Caminhos aceitos para o agregador:
-  router.get('/project-summary', handleProjectSummary);
-  router.get('/entity/summary', handleProjectSummary); // <- alias usado pela sua aba
-
-  // ---------- Follow GET/POST ----------
+  // ---------- Follow GET/POST (segue qualquer related api/v2/...) ----------
   function sanitizeFollowPath(raw: string): string {
+    // tira host se vier absoluto e garante que começa com /api/v2
     const rel = raw.replace(/^https?:\/\/[^/]+/i, '').replace(/^\/+/, '');
     if (!/^api\/v2\/.+/i.test(rel)) {
       throw new Error('Invalid or unsupported follow path');
     }
     let path = '/' + rel;
+    // stdout: texto
     if (/\/stdout\/?$/.test(path) && !/[?&]format=/.test(path)) {
       path += (path.includes('?') ? '&' : '?') + 'format=txt';
     }
     return path;
   }
 
-  async function doFollow(path: string, init?: any) {
+  async function doFollow(path: string, init?: RequestInit) {
     const full = new URL(path, controllerUrl).toString();
-    const headers = { Authorization: `Bearer ${token}`, ...(init?.headers ?? {}) };
-    return fetch(full, { agent: httpsAgent as any, headers, ...init });
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      ...(init?.headers ?? {}),
+    };
+    return fetch(full, { agent: httpsAgent, headers, ...init });
   }
 
   router.get('/follow', async (req, res) => {
@@ -290,7 +283,9 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
       try {
         if (ct.includes('application/json') || ct.includes('text/json')) body = await r.json();
         else body = { text: await r.text() };
-      } catch { body = {}; }
+      } catch {
+        body = {};
+      }
       res.status(r.status).json(body ?? {});
     } catch (e: any) {
       res.status(400).json({ error: e?.message ?? 'Invalid follow path' });
@@ -314,7 +309,9 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
       try {
         if (ct.includes('application/json') || ct.includes('text/json')) body = await r.json();
         else body = { text: await r.text() };
-      } catch { body = {}; }
+      } catch {
+        body = {};
+      }
       res.status(r.status).json(body ?? {});
     } catch (e: any) {
       res.status(400).json({ error: e?.message ?? 'Invalid follow path' });
@@ -382,11 +379,15 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
   }
 
   async function fetchMetricsWithFallback() {
-    let r = await aapFetch(RESOURCES.metrics, { headers: { Accept: 'text/plain; version=0.0.4' } });
-    if (r.status === 401) r = await aapFetch(RESOURCES.metrics);
+    let r = await aapFetch(RESOURCES.metrics, {
+      headers: { Accept: 'text/plain; version=0.0.4' },
+    });
+    if (r.status === 401) {
+      r = await aapFetch(RESOURCES.metrics); // sem Accept
+    }
     if (r.status === 401 && basicAuthHeader) {
       r = await fetch(`${controllerUrl}${RESOURCES.metrics}`, {
-        agent: httpsAgent as any,
+        agent: httpsAgent,
         headers: { Authorization: basicAuthHeader, Accept: 'text/plain; version=0.0.4' },
       });
     }
@@ -405,6 +406,54 @@ export async function createRouter({ logger, config }: Deps): Promise<express.Ro
     const txt = await r.text().catch(() => '');
     const parsed = parsePrometheusText(txt);
     res.status(r.status).json({ metrics: parsed });
+  });
+
+  // ---------- (Opcional) Summary por projeto (nome ou id) ----------
+  router.get('/entity/summary', async (req, res) => {
+    try {
+      const projectInput = String(req.query.project ?? '').trim();
+      if (!projectInput) return res.status(400).json({ error: 'Missing project (name or id)' });
+
+      // resolve ID do projeto
+      let projectId: number | null = null;
+      if (/^\d+$/.test(projectInput)) {
+        projectId = Number(projectInput);
+      } else {
+        const q = new URLSearchParams({ name__exact: projectInput, page_size: '2' }).toString();
+        const pr = await aapFetch(`${RESOURCES.projects}?${q}`);
+        const pj = await pr.json().catch(() => ({}));
+        projectId = pj?.results?.[0]?.id ?? null;
+      }
+      if (!projectId) return res.status(404).json({ error: 'Project not found' });
+
+      // busca agregada
+      const [jobsR, jtsR] = await Promise.all([
+        aapFetch(`${RESOURCES.jobs}?${new URLSearchParams({
+          project: String(projectId),
+          page_size: '50',
+          order_by: '-finished',
+        }).toString()}`),
+        aapFetch(`${RESOURCES.job_templates}?${new URLSearchParams({
+          project: String(projectId),
+          page_size: '100',
+        }).toString()}`),
+      ]);
+
+      const jobs = await jobsR.json().catch(() => ({}));
+      const jts = await jtsR.json().catch(() => ({}));
+
+      res.json({
+        project: projectId,
+        counts: {
+          jobs: jobs?.count ?? (Array.isArray(jobs?.results) ? jobs.results.length : 0),
+          job_templates: jts?.count ?? (Array.isArray(jts?.results) ? jts.results.length : 0),
+        },
+        jobs: jobs?.results ?? [],
+        job_templates: jts?.results ?? [],
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message ?? 'summary failed' });
+    }
   });
 
   return router;
